@@ -291,7 +291,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
               `UPDATE equipment SET live_qty = GREATEST(0, live_qty - $3)
                WHERE id = (
                  SELECT e.id FROM equipment e
-                 WHERE e.outlet_id = $1 AND e.kind = 'tank' AND e.product_id = $2
+                 WHERE e.outlet_id = $1 AND e.kind = 'tank' AND e.product_id = $2 AND e.active = true
                  ORDER BY e.label LIMIT 1
                )`,
               [outlet.id, product, money(line.qty) / 1000],
@@ -349,7 +349,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
               `UPDATE equipment SET live_qty = live_qty + $3
                WHERE id = (
                  SELECT e.id FROM equipment e
-                 WHERE e.outlet_id = $1 AND e.kind = 'tank' AND e.product_id = $2
+                 WHERE e.outlet_id = $1 AND e.kind = 'tank' AND e.product_id = $2 AND e.active = true
                  ORDER BY e.label LIMIT 1
                )`,
               [outlet.id, product, stockQty],
@@ -1288,7 +1288,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
       parentId = req.body?.parentId || null;
       if (!parentId && productId) {
         const tank = await pool.query(
-          `SELECT id FROM equipment WHERE outlet_id = $1 AND kind = 'tank' AND product_id = $2 ORDER BY label LIMIT 1`,
+          `SELECT id FROM equipment WHERE outlet_id = $1 AND kind = 'tank' AND product_id = $2 AND active = true ORDER BY label LIMIT 1`,
           [outlet.id, productId],
         );
         parentId = tank.rows[0]?.id ?? null;
@@ -1731,7 +1731,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
             `UPDATE equipment SET live_qty = live_qty + $3
              WHERE id = (
                SELECT e.id FROM equipment e
-               WHERE e.outlet_id = $1 AND e.kind = 'tank' AND e.product_id = $2
+               WHERE e.outlet_id = $1 AND e.kind = 'tank' AND e.product_id = $2 AND e.active = true
                ORDER BY e.label LIMIT 1
              )`,
             [shift.outlet_id, row.product_id, qty / 1000],

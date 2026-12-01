@@ -998,7 +998,7 @@ app.get("/api/notifications", wrap(async (req, res) => {
       [outlet.id],
     ),
     pool.query(
-      `SELECT * FROM equipment WHERE outlet_id = $1 AND kind = 'tank'`,
+      `SELECT * FROM equipment WHERE outlet_id = $1 AND kind = 'tank' AND active = true`,
       [outlet.id],
     ),
     pool.query(
@@ -1244,9 +1244,9 @@ app.get("/api/dashboard", wrap(async (req, res) => {
       [outlet.id],
     ).catch(() => ({ rows: [{ total: 0 }] })),
     pool.query(
-      `SELECT e.id, e.label, e.live_qty, e.capacity, pr.name AS product, pr.id AS product_id
+      `SELECT e.id, e.label, e.live_qty, e.capacity, e.active, pr.name AS product, pr.id AS product_id
        FROM equipment e LEFT JOIN products pr ON pr.id = e.product_id
-       WHERE e.outlet_id = $1 AND e.kind = 'tank'
+       WHERE e.outlet_id = $1 AND e.kind = 'tank' AND e.active = true
        ORDER BY e.label`,
       [outlet.id],
     ),
@@ -1339,6 +1339,7 @@ app.get("/api/dashboard", wrap(async (req, res) => {
       product: row.product,
       liveQty: num(row.live_qty),
       capacity: num(row.capacity),
+      active: row.active !== false,
     })),
     fuels: fuels.rows.map((row) => ({
       id: row.id,

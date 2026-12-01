@@ -272,7 +272,7 @@ async function moveStock(client, outletId, productId, kind, qtyDelta, saleItemId
       `UPDATE equipment SET live_qty = GREATEST(0, live_qty + $3)
        WHERE id = (
          SELECT e.id FROM equipment e
-         WHERE e.outlet_id = $1 AND e.kind = 'tank' AND e.product_id = $2
+         WHERE e.outlet_id = $1 AND e.kind = 'tank' AND e.product_id = $2 AND e.active = true
          ORDER BY e.label LIMIT 1
        )`,
       [outletId, productId, qtyDelta / 1000],
