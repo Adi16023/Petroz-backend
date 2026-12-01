@@ -19,6 +19,7 @@ import { registerPublicVideoTutorials, registerVideoTutorials } from "./video-tu
 import { registerStockAudits } from "./stock-audits.mjs";
 import { withDocumentCashiers } from "./shift-cashiers.mjs";
 import { shiftReadingQty } from "./shift-readings.mjs";
+import { registerDeskBundle } from "./desk-bundle.mjs";
 
 const DOCUMENT_KINDS = [
   "sale",
@@ -154,10 +155,12 @@ function documentDto(row) {
 }
 
 function shiftDto(row) {
+  const dutyRows = Array.isArray(row.duties) ? row.duties : [];
   return {
     id: row.id,
     outletId: row.outlet_id,
     label: row.label,
+    type: row.type ?? null,
     startsAt: row.starts_at,
     endsAt: row.ends_at,
     status: row.status,
@@ -169,6 +172,15 @@ function shiftDto(row) {
     investigation: row.investigation,
     investigationNote: row.investigation_note,
     entry: row.entry && typeof row.entry === "object" ? row.entry : {},
+    // Include duties on the list payload so the desk does not N+1 /api/shifts/:id.
+    duties: dutyRows.map((duty) => ({
+      id: duty.id,
+      partyId: duty.userId ?? duty.partyId ?? null,
+      nozzleId: duty.nozzleId ?? null,
+      windowStart: duty.windowStart,
+      windowEnd: duty.windowEnd,
+      checkedOutAt: duty.checkedOutAt ?? null,
+    })),
   };
 }
 
@@ -2194,6 +2206,13 @@ const demo = await ensureDemo(pool);
 if (demo.seeded) console.log("Loaded desk data for both outlets.");
 
 const port = Number(process.env.PORT) || 3001;
+registerDeskBundle(app, {
+  wrap,
+  bad,
+  assertOutlet,
+  pool,
+  port: () => port,
+});
 app.listen(port, () => {
   console.log(`Petroz API listening on ${port}`);
 });
