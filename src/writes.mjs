@@ -618,8 +618,18 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
           }
           if (sets.length) await client.query(`UPDATE purchases SET ${sets.join(", ")} WHERE id = $1`, params);
           const line = req.body.line;
-          const item = await client.query(`SELECT id FROM purchase_items WHERE purchase_id = $1 ORDER BY id LIMIT 1`, [row.id]);
+          const item = await client.query(
+            `SELECT i.id, i.product_id, i.qty, i.qty_received, pr.kind, pr.name
+             FROM purchase_items i
+             LEFT JOIN products pr ON pr.id = i.product_id
+             WHERE i.purchase_id = $1
+             ORDER BY i.id
+             LIMIT 1`,
+            [row.id],
+          );
           if (item.rows[0]) {
+            const before = item.rows[0];
+            const beforeQty = before.qty_received == null ? money(before.qty) : money(before.qty_received);
             const product = line.description ? await productId(req.user, line.description) : null;
             await client.query(
               `UPDATE purchase_items
@@ -631,7 +641,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
                    qty_received = COALESCE($7, qty_received)
                WHERE id = $1`,
               [
-                item.rows[0].id,
+                before.id,
                 line.description == null || line.description === "" ? null : String(line.description),
                 product,
                 line.qty == null || line.qty === "" ? null : money(line.qty),
@@ -640,6 +650,34 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
                 line.qtyReceived == null || line.qtyReceived === "" ? null : money(line.qtyReceived),
               ],
             );
+            const after = await client.query(
+              `SELECT i.product_id, i.qty, i.qty_received, pr.kind, pr.name
+               FROM purchase_items i
+               LEFT JOIN products pr ON pr.id = i.product_id
+               WHERE i.id = $1`,
+              [before.id],
+            );
+            const next = after.rows[0] ?? before;
+            const afterQty = next.qty_received == null ? money(next.qty) : money(next.qty_received);
+            // Reverse the stock that was booked on create, then apply the edited line.
+            // Without this, delete reverses the edited qty/product and desyncs tanks (and can hit the wrong fuel).
+            if (before.product_id && beforeQty) {
+              if (before.kind === "fuel") {
+                await adjustFuelTank(client, outlet.id, before.product_id, -purchaseStockKl(before.name, beforeQty));
+              } else {
+                await moveShopStock(client, outlet.id, before.product_id, -beforeQty, { restore: true });
+              }
+            }
+            if (next.product_id && afterQty) {
+              if (next.kind === "fuel") {
+                await adjustFuelTank(client, outlet.id, next.product_id, purchaseStockKl(next.name, afterQty));
+              } else {
+                await moveShopStock(client, outlet.id, next.product_id, afterQty, {
+                  purchasePrice: line.rate == null || line.rate === "" ? null : money(line.rate),
+                  purchaseItemId: before.id,
+                });
+              }
+            }
           }
           await client.query(
             `INSERT INTO activity (outlet_id,actor_id,action,detail,target_table,target_id) VALUES($1,$2,'updated',$3,$4,$5)`,
