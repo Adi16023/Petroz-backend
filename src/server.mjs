@@ -419,7 +419,7 @@ function capitalDto(row) {
   };
 }
 
-const CAPITAL_KINDS = new Set(["investment", "withdrawal", "loan"]);
+const CAPITAL_KINDS = new Set(["investment", "withdrawal", "loan", "loan_repayment"]);
 
 app.get("/api/capital", wrap(async (req, res) => {
   const outlet = await assertOutlet(pool, req.user, req.query.outletId);
@@ -457,7 +457,7 @@ app.post("/api/capital", wrap(async (req, res) => {
     throw bad("Capital entries stay with the bunk desk.", 403);
   }
   const kind = String(req.body?.kind ?? "").trim();
-  if (!CAPITAL_KINDS.has(kind)) throw bad("Choose investment, withdrawal, or loan.");
+  if (!CAPITAL_KINDS.has(kind)) throw bad("Choose investment, withdrawal, loan, or loan repayment.");
   const party = String(req.body?.partyName ?? req.body?.party ?? "").trim();
   if (!party) throw bad("Enter a name.");
   const amount = Number(String(req.body?.amount ?? "").replace(/[^\d.-]/g, ""));

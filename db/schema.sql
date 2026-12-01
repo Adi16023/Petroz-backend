@@ -821,7 +821,7 @@ CREATE TABLE IF NOT EXISTS capital (
   note text,
   created_by uuid REFERENCES users (id),
   created_at timestamptz NOT NULL DEFAULT now(),
-  CHECK (kind IN ('investment', 'withdrawal', 'loan')),
+  CHECK (kind IN ('investment', 'withdrawal', 'loan', 'loan_repayment')),
   CHECK (mode IN ('cash', 'bank')),
   CHECK (amount > 0)
 );
@@ -841,7 +841,7 @@ CREATE TABLE IF NOT EXISTS transactions (
   status text NOT NULL DEFAULT 'posted',
   created_by uuid REFERENCES users (id),
   created_at timestamptz NOT NULL DEFAULT now(),
-  CHECK (kind IN ('investment', 'withdrawal', 'loan')),
+  CHECK (kind IN ('investment', 'withdrawal', 'loan', 'loan_repayment')),
   CHECK (mode IN ('cash', 'bank')),
   CHECK (status IN ('posted', 'reversed')),
   CHECK (amount > 0)
