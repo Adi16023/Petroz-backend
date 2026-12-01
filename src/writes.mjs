@@ -213,10 +213,42 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     const { rows } = await pool.query(
       `SELECT id FROM products
        WHERE settings_id = $1 AND (lower(name) = lower($2) OR lower(name) = lower($3))
+       ORDER BY active DESC, created_at ASC
        LIMIT 1`,
       [user.settings_id, label, fuel],
     );
     return rows[0]?.id ?? null;
+  }
+
+  /** Tank stock is KL. Liquid purchase qty is litres (same unit as sales / rate-per-litre). */
+  function purchaseStockKl(fuelName, qty) {
+    const amount = money(qty);
+    const key = String(fuelName ?? "").trim().toLowerCase();
+    if (!key || key === "cng" || key.includes("ev")) return amount;
+    return amount / 1000;
+  }
+
+  async function adjustFuelTank(client, outletId, productId, deltaKl) {
+    if (!productId || !deltaKl) return;
+    await client.query(
+      `UPDATE equipment SET live_qty = GREATEST(0, live_qty + $3)
+       WHERE id = (
+         SELECT e.id
+         FROM equipment e
+         JOIN products target ON target.id = $2
+         LEFT JOIN products mine ON mine.id = e.product_id
+         WHERE e.outlet_id = $1
+           AND e.kind = 'tank'
+           AND e.active = true
+           AND (
+             e.product_id = $2
+             OR lower(coalesce(mine.name, '')) = lower(target.name)
+           )
+         ORDER BY (e.product_id = $2) DESC, e.label
+         LIMIT 1
+       )`,
+      [outletId, productId, deltaKl],
+    );
   }
 
   app.post("/api/documents", wrap(async (req, res) => {
@@ -285,17 +317,9 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
              VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
             [id, product, line.equipmentId || null, line.description ?? line.productName ?? null, money(line.qty), money(line.rate), money(line.amount)],
           );
-          const sold = product ? await client.query(`SELECT kind FROM products WHERE id = $1`, [product]) : { rows: [] };
+          const sold = product ? await client.query(`SELECT kind, name FROM products WHERE id = $1`, [product]) : { rows: [] };
           if (sold.rows[0]?.kind === "fuel") {
-            await client.query(
-              `UPDATE equipment SET live_qty = GREATEST(0, live_qty - $3)
-               WHERE id = (
-                 SELECT e.id FROM equipment e
-                 WHERE e.outlet_id = $1 AND e.kind = 'tank' AND e.product_id = $2 AND e.active = true
-                 ORDER BY e.label LIMIT 1
-               )`,
-              [outlet.id, product, money(line.qty) / 1000],
-            );
+            await adjustFuelTank(client, outlet.id, product, -(money(line.qty) / 1000));
           } else if (product) {
             if (money(line.qty) < 0) throw bad("Sale quantity cannot be negative.");
             if (status === "cancelled") {
@@ -343,17 +367,9 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
             [id, product, line.equipmentId || null, line.description ?? line.productName ?? null, money(line.qty), money(line.rate), money(line.amount), received],
           );
           const stockQty = received ?? (kind === "purchase" ? money(line.qty) : 0);
-          const bought = product ? await client.query(`SELECT kind FROM products WHERE id = $1`, [product]) : { rows: [] };
+          const bought = product ? await client.query(`SELECT kind, name FROM products WHERE id = $1`, [product]) : { rows: [] };
           if (product && stockQty && bought.rows[0]?.kind === "fuel") {
-            await client.query(
-              `UPDATE equipment SET live_qty = live_qty + $3
-               WHERE id = (
-                 SELECT e.id FROM equipment e
-                 WHERE e.outlet_id = $1 AND e.kind = 'tank' AND e.product_id = $2 AND e.active = true
-                 ORDER BY e.label LIMIT 1
-               )`,
-              [outlet.id, product, stockQty],
-            );
+            await adjustFuelTank(client, outlet.id, product, purchaseStockKl(bought.rows[0].name, stockQty));
           } else if (product && stockQty) {
             await moveShopStock(client, outlet.id, product, stockQty, {
               purchasePrice: money(line.rate),
@@ -761,6 +777,44 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
+        if (table === "purchases") {
+          const items = await client.query(
+            `SELECT i.product_id, i.qty, i.qty_received, pr.kind, pr.name
+             FROM purchase_items i
+             LEFT JOIN products pr ON pr.id = i.product_id
+             WHERE i.purchase_id = $1`,
+            [row.id],
+          );
+          for (const item of items.rows) {
+            const stockQty = item.qty_received == null ? money(item.qty) : money(item.qty_received);
+            if (!item.product_id || !stockQty) continue;
+            if (item.kind === "fuel") {
+              await adjustFuelTank(client, outlet.id, item.product_id, -purchaseStockKl(item.name, stockQty));
+            } else {
+              await moveShopStock(client, outlet.id, item.product_id, -stockQty, { restore: true });
+            }
+          }
+        } else if (table === "sales") {
+          const items = await client.query(
+            `SELECT i.id AS sale_item_id, i.product_id, i.qty, pr.kind
+             FROM sale_items i
+             LEFT JOIN products pr ON pr.id = i.product_id
+             WHERE i.sale_id = $1`,
+            [row.id],
+          );
+          const sale = await client.query(`SELECT status FROM sales WHERE id = $1`, [row.id]);
+          if (sale.rows[0]?.status !== "cancelled") {
+            for (const item of items.rows) {
+              const qty = money(item.qty);
+              if (!item.product_id || !qty) continue;
+              if (item.kind === "fuel") {
+                await adjustFuelTank(client, outlet.id, item.product_id, qty / 1000);
+              } else {
+                await moveShopStock(client, outlet.id, item.product_id, qty, { saleItemId: item.sale_item_id, restore: true });
+              }
+            }
+          }
+        }
         if (child) await client.query(`DELETE FROM ${child} WHERE ${fk} = $1`, [row.id]);
         await client.query(`DELETE FROM ${table} WHERE id = $1`, [row.id]);
         await client.query(
@@ -1255,7 +1309,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     const label = String(name ?? "").trim();
     if (!label || label.toLowerCase() === "not assigned") return null;
     const found = await pool.query(
-      `SELECT id FROM products WHERE settings_id = $1 AND kind = 'fuel' AND lower(name) = lower($2) ORDER BY created_at LIMIT 1`,
+      `SELECT id FROM products WHERE settings_id = $1 AND kind = 'fuel' AND lower(name) = lower($2) ORDER BY active DESC, created_at LIMIT 1`,
       [settingsId, label],
     );
     if (found.rows[0]) return found.rows[0].id;
@@ -1727,15 +1781,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
         const qty = Number(row.qty) || 0;
         if (!row.product_id || !qty) continue;
         if (row.kind === "fuel") {
-          await client.query(
-            `UPDATE equipment SET live_qty = live_qty + $3
-             WHERE id = (
-               SELECT e.id FROM equipment e
-               WHERE e.outlet_id = $1 AND e.kind = 'tank' AND e.product_id = $2 AND e.active = true
-               ORDER BY e.label LIMIT 1
-             )`,
-            [shift.outlet_id, row.product_id, qty / 1000],
-          );
+          await adjustFuelTank(client, shift.outlet_id, row.product_id, qty / 1000);
           continue;
         }
         await moveShopStock(client, shift.outlet_id, row.product_id, qty, { saleItemId: row.sale_item_id, restore: true });

@@ -271,9 +271,19 @@ async function moveStock(client, outletId, productId, kind, qtyDelta, saleItemId
     await client.query(
       `UPDATE equipment SET live_qty = GREATEST(0, live_qty + $3)
        WHERE id = (
-         SELECT e.id FROM equipment e
-         WHERE e.outlet_id = $1 AND e.kind = 'tank' AND e.product_id = $2 AND e.active = true
-         ORDER BY e.label LIMIT 1
+         SELECT e.id
+         FROM equipment e
+         JOIN products target ON target.id = $2
+         LEFT JOIN products mine ON mine.id = e.product_id
+         WHERE e.outlet_id = $1
+           AND e.kind = 'tank'
+           AND e.active = true
+           AND (
+             e.product_id = $2
+             OR lower(coalesce(mine.name, '')) = lower(target.name)
+           )
+         ORDER BY (e.product_id = $2) DESC, e.label
+         LIMIT 1
        )`,
       [outletId, productId, qtyDelta / 1000],
     );

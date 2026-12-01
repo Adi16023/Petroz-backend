@@ -20,7 +20,7 @@ test("purchases atomically queue shop CP/SP while fuel prices still update immed
       CREATE TABLE sales (id uuid PRIMARY KEY DEFAULT gen_random_uuid(),outlet_id uuid,status text,user_id text,shift_id text,
         doc_no text,doc_date date,due_date date,amount numeric,charges numeric,net numeric,mode text,category text,reference text,vehicle text,note text,created_by text);
       CREATE TABLE sale_items (id uuid PRIMARY KEY DEFAULT gen_random_uuid(),sale_id uuid,product_id uuid,equipment_id text,description text,qty numeric,rate numeric,amount numeric);
-      CREATE TABLE equipment (id uuid DEFAULT gen_random_uuid(), outlet_id uuid, product_id uuid, kind text, label text, live_qty numeric);
+      CREATE TABLE equipment (id uuid DEFAULT gen_random_uuid(), outlet_id uuid, product_id uuid, kind text, label text, live_qty numeric, active boolean DEFAULT true);
       CREATE TABLE activity (outlet_id text, actor_id text, action text, detail text, target_table text, target_id uuid);
       INSERT INTO products (settings_id,name,kind,purchase_price,selling_price,created_at) VALUES
         ('dealer','Oil','lube',250,400,'2026-01-01'), ('dealer','Water','fmcg',10,20,'2026-01-01'),
@@ -65,8 +65,9 @@ test("purchases atomically queue shop CP/SP while fuel prices still update immed
     assert.deepEqual(queued, [{ qty:100,cp:300,sp:450 },{ qty:100,cp:320,sp:470 }]);
     await purchase("Water", 15, 25);
     assert.deepEqual(await prices("Water"), { cp: 15, sp: 25 });
-    await purchase("Petrol", 90, 110);
+    await purchase("Petrol", 90, 110, { line: { qty: 100000, qtyReceived: 100000, amount: 100000 * 90 } });
     assert.deepEqual(await prices("Petrol"), { cp: 90, sp: 110 });
+    // Fuel purchase qty is litres; tank live_qty is KL.
     assert.equal((await db.query("SELECT live_qty::float AS qty FROM equipment")).rows[0].qty, 100);
     assert.ok((await db.query("SELECT price_at FROM products WHERE name='Petrol'")).rows[0].price_at);
     await purchase("Oil", 999, undefined);
