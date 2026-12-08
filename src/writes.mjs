@@ -1683,7 +1683,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     if (!["staff", "manager"].includes(person.role)) throw bad("Pick an employee.");
     if (person.outlet_id && person.outlet_id !== outlet.id) throw bad("That employee is on another outlet.");
     if (person.active === false) throw bad("That employee is inactive.");
-    const dealer = ["owner", "manager", "super_admin"].includes(req.user.role);
+    const dealer = ["owner", "manager", "super_admin", "attendance"].includes(req.user.role);
     if (!dealer && req.user.id !== person.id) throw bad("You can raise a query for yourself.");
     const inserted = await pool.query(
       `INSERT INTO queries (outlet_id, user_id, category, detail, status, created_by)
@@ -1696,7 +1696,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
   }));
 
   app.patch("/api/queries/:id", wrap(async (req, res) => {
-    if (!["owner", "manager", "super_admin"].includes(req.user.role)) throw bad("Queries are closed by the bunk desk.", 403);
+    if (!["owner", "manager", "super_admin", "attendance"].includes(req.user.role)) throw bad("Queries are closed by the bunk desk.", 403);
     const status = req.body?.status;
     if (status !== "addressed" && status !== "clarified") throw bad("Mark the query addressed or clarified.");
     const reply = String(req.body?.reply ?? "").trim();
