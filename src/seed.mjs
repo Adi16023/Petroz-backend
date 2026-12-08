@@ -63,7 +63,7 @@ export async function ensureAttendanceUser(pool) {
   const phone = process.env.SEED_ATTENDANCE_PHONE || "9800011420";
   const password = process.env.SEED_ATTENDANCE_PASSWORD || "1142";
   const name = process.env.SEED_ATTENDANCE_NAME || "Attendance";
-  const businessType = process.env.SEED_ATTENDANCE_BUSINESS_TYPE || "Services";
+  const businessType = process.env.SEED_ATTENDANCE_BUSINESS_TYPE || "IT Software";
   const businessName = process.env.SEED_ATTENDANCE_BUSINESS_NAME || "Attendance Demo";
   const officeAddress = process.env.SEED_ATTENDANCE_OFFICE_ADDRESS || "Demo office address";
   const passwordHash = await bcrypt.hash(password, 10);
