@@ -2414,12 +2414,81 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
         [req.user.settings_id, JSON.stringify([{ name: req.body.schedule.name, cadence: req.body.schedule.cadence || "" }])],
       );
     }
+    const hasBusinessType = req.body != null && Object.prototype.hasOwnProperty.call(req.body, "businessType");
+    const hasBusinessName = req.body != null && Object.prototype.hasOwnProperty.call(req.body, "businessName");
+    const hasOfficeAddress = req.body != null && Object.prototype.hasOwnProperty.call(req.body, "officeAddress");
+    if (hasBusinessType || hasBusinessName || hasOfficeAddress) {
+      if (!["owner", "super_admin", "attendance"].includes(req.user.role)) throw bad("You cannot save business profile.", 403);
+      let settingsId = req.user.settings_id;
+      if (!settingsId && req.body.outletId) {
+        const outlet = await assertOutlet(pool, req.user, req.body.outletId);
+        settingsId = outlet.settings_id;
+      }
+      if (!settingsId && req.user.role === "attendance") {
+        const created = await pool.query(
+          `INSERT INTO settings (auto_approve_below, variance_alert, tenant_kind)
+           VALUES (500, 200, 'attendance_business')
+           RETURNING id`,
+        );
+        settingsId = created.rows[0].id;
+        await pool.query(`UPDATE users SET settings_id = $2 WHERE id = $1`, [req.user.id, settingsId]);
+        req.user.settings_id = settingsId;
+      }
+      if (!settingsId) throw bad("Pick a dealer first.");
+      const current = await pool.query(
+        `SELECT business_type, business_name, office_address FROM settings WHERE id = $1`,
+        [settingsId],
+      );
+      const row = current.rows[0] ?? {};
+      const businessType = hasBusinessType ? String(req.body.businessType ?? "").trim() : String(row.business_type ?? "").trim();
+      const businessName = hasBusinessName ? String(req.body.businessName ?? "").trim() : String(row.business_name ?? "").trim();
+      const officeAddress = hasOfficeAddress ? String(req.body.officeAddress ?? "").trim() : String(row.office_address ?? "").trim();
+      if (!businessType) throw bad("Business type is required.");
+      if (!businessName) throw bad("Business name is required.");
+      if (!officeAddress) throw bad("Office address is required.");
+      await pool.query(
+        `UPDATE settings SET
+           business_type = $2,
+           business_name = $3,
+           office_address = $4,
+           tenant_kind = COALESCE(NULLIF(tenant_kind, ''), CASE WHEN $5 THEN 'attendance_business' ELSE tenant_kind END)
+         WHERE id = $1`,
+        [settingsId, businessType, businessName, officeAddress, req.user.role === "attendance"],
+      );
+      const home = await pool.query(
+        `SELECT id FROM outlets WHERE settings_id = $1 ORDER BY created_at ASC LIMIT 1`,
+        [settingsId],
+      );
+      if (home.rows[0]) {
+        await pool.query(
+          `UPDATE outlets SET name = $2, address = $3, business_type = $4 WHERE id = $1`,
+          [home.rows[0].id, businessName, officeAddress, businessType],
+        );
+      } else if (req.user.role === "attendance") {
+        const codeBase = businessName.replace(/[^a-z0-9]/gi, "").toUpperCase().slice(0, 8) || "BIZ";
+        await pool.query(
+          `INSERT INTO outlets (settings_id, name, code, address, business_type)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [settingsId, businessName, codeBase.slice(0, 12), officeAddress, businessType],
+        );
+      }
+    }
     if (req.body?.attendance && typeof req.body.attendance === "object" && !Array.isArray(req.body.attendance)) {
       if (!["owner", "super_admin", "manager", "attendance"].includes(req.user.role)) throw bad("You cannot save attendance settings.", 403);
       let settingsId = req.user.settings_id;
       if (!settingsId && req.body.outletId) {
         const outlet = await assertOutlet(pool, req.user, req.body.outletId);
         settingsId = outlet.settings_id;
+      }
+      if (!settingsId && req.user.role === "attendance") {
+        const created = await pool.query(
+          `INSERT INTO settings (auto_approve_below, variance_alert, tenant_kind)
+           VALUES (500, 200, 'attendance_business')
+           RETURNING id`,
+        );
+        settingsId = created.rows[0].id;
+        await pool.query(`UPDATE users SET settings_id = $2 WHERE id = $1`, [req.user.id, settingsId]);
+        req.user.settings_id = settingsId;
       }
       if (!settingsId) throw bad("Pick a dealer first.");
       await pool.query(

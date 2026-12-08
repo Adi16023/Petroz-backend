@@ -80,7 +80,14 @@ export async function outletIdsFor(pool, user) {
     const { rows } = await pool.query(`SELECT id FROM outlets ORDER BY name`);
     return rows.map((row) => row.id);
   }
-  if (user.role === "attendance") return [];
+  if (user.role === "attendance") {
+    if (!user.settings_id) return [];
+    const { rows } = await pool.query(
+      `SELECT id FROM outlets WHERE settings_id = $1 ORDER BY name`,
+      [user.settings_id],
+    );
+    return rows.map((row) => row.id);
+  }
   if (!user.outlet_id || user.role === "owner" || user.role === "auditor" || user.role === "accounts_auditor") {
     const { rows } = await pool.query(
       `SELECT id FROM outlets WHERE settings_id = $1 ORDER BY name`,

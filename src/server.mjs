@@ -91,8 +91,33 @@ function partyDto(row, extra = {}) {
     active: row.active,
     profile: row.profile && typeof row.profile === "object" ? row.profile : {},
     outletIds: row.outlet_ids ?? [],
+    businessType: row.business_type ?? null,
+    businessName: row.business_name ?? null,
+    officeAddress: row.office_address ?? null,
     ...extra,
   };
+}
+
+function businessFieldsFromBody(body) {
+  const businessType = String(body?.businessType ?? "").trim();
+  const businessName = String(body?.businessName ?? "").trim();
+  const officeAddress = String(body?.officeAddress ?? "").trim();
+  return { businessType, businessName, officeAddress };
+}
+
+function requireBusinessProfile({ businessType, businessName, officeAddress }) {
+  if (!businessType) throw bad("Business type is required.");
+  if (!businessName) throw bad("Business name is required.");
+  if (!officeAddress) throw bad("Office address is required.");
+}
+
+async function loadBusinessSettings(pool, settingsId) {
+  if (!settingsId) return { business_type: null, business_name: null, office_address: null };
+  const { rows } = await pool.query(
+    `SELECT business_type, business_name, office_address FROM settings WHERE id = $1`,
+    [settingsId],
+  );
+  return rows[0] ?? { business_type: null, business_name: null, office_address: null };
 }
 
 function creditHealth(outstanding, limit) {
@@ -208,9 +233,10 @@ const auth = requireAuth(pool);
 app.post("/api/login", wrap(async (req, res) => {
   const user = await login(pool, req.body?.phone, req.body?.password);
   const outletIds = await outletIdsFor(pool, user);
+  const business = await loadBusinessSettings(pool, user.settings_id);
   res.json({
     token: signToken(user),
-    user: partyDto({ ...user, outlet_ids: outletIds }),
+    user: partyDto({ ...user, ...business, outlet_ids: outletIds }),
   });
 }));
 
@@ -222,7 +248,8 @@ app.use("/api", auth);
 
 app.get("/api/me", wrap(async (req, res) => {
   const outletIds = await outletIdsFor(pool, req.user);
-  res.json(partyDto({ ...req.user, outlet_ids: outletIds }));
+  const business = await loadBusinessSettings(pool, req.user.settings_id);
+  res.json(partyDto({ ...req.user, ...business, outlet_ids: outletIds }));
 }));
 
 function keptText(current, fallback) {
@@ -304,6 +331,10 @@ app.get("/api/dealer", wrap(async (req, res) => {
     desk: deskWithOutlet(storedDesk, outlet, owner.rows[0]),
     companyImage: withImages ? dealer.company_image || null : null,
     bannerImage: withImages ? dealer.banner_image || null : null,
+    businessType: dealer.business_type || null,
+    businessName: dealer.business_name || null,
+    officeAddress: dealer.office_address || null,
+    tenantKind: dealer.tenant_kind || null,
   });
 }));
 
@@ -860,11 +891,100 @@ app.post("/api/admin/outlets", wrap(async (req, res) => {
   }
 }));
 
+/** Super-admin hard delete — used by E2E cleanup for throwaway Journey Fuels outlets. */
+app.delete("/api/admin/outlets/:id", wrap(async (req, res) => {
+  requireSuper(req.user);
+  const outletId = String(req.params.id || "").trim();
+  if (!outletId) throw bad("Outlet id is required.");
+  const found = await pool.query(`SELECT id, settings_id, name FROM outlets WHERE id = $1`, [outletId]);
+  const outlet = found.rows[0];
+  if (!outlet) throw bad("Outlet not found.", 404);
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const settingsId = outlet.settings_id;
+
+    await client.query(
+      `DELETE FROM document_items WHERE document_id IN (SELECT id FROM documents WHERE outlet_id = $1)`,
+      [outletId],
+    );
+    await client.query(`DELETE FROM documents WHERE outlet_id = $1`, [outletId]);
+    await client.query(
+      `DELETE FROM sale_items WHERE sale_id IN (SELECT id FROM sales WHERE outlet_id = $1)`,
+      [outletId],
+    );
+    await client.query(`DELETE FROM sales WHERE outlet_id = $1`, [outletId]);
+    await client.query(
+      `DELETE FROM purchase_items WHERE purchase_id IN (SELECT id FROM purchases WHERE outlet_id = $1)`,
+      [outletId],
+    );
+    await client.query(`DELETE FROM purchases WHERE outlet_id = $1`, [outletId]);
+    await client.query(`DELETE FROM expenses WHERE outlet_id = $1`, [outletId]);
+    await client.query(`DELETE FROM banking WHERE outlet_id = $1`, [outletId]);
+    await client.query(
+      `DELETE FROM transactions WHERE outlet_id = $1`,
+      [outletId],
+    ).catch(() => undefined);
+    await client.query(`DELETE FROM capital WHERE outlet_id = $1`, [outletId]).catch(() => undefined);
+    await client.query(`DELETE FROM billing WHERE outlet_id = $1`, [outletId]).catch(() => undefined);
+    await client.query(`DELETE FROM attendance WHERE outlet_id = $1`, [outletId]).catch(() => undefined);
+    await client.query(
+      `DELETE FROM dip_readings WHERE equipment_id IN (SELECT id FROM equipment WHERE outlet_id = $1)`,
+      [outletId],
+    );
+    await client.query(`DELETE FROM shifts WHERE outlet_id = $1`, [outletId]);
+    await client.query(`DELETE FROM equipment WHERE outlet_id = $1`, [outletId]);
+    await client.query(`DELETE FROM balances WHERE outlet_id = $1`, [outletId]);
+    await client.query(`DELETE FROM vendors WHERE outlet_id = $1`, [outletId]).catch(() => undefined);
+    await client.query(`DELETE FROM contacts WHERE outlet_id = $1`, [outletId]).catch(() => undefined);
+    await client.query(`DELETE FROM temp_credit_customers WHERE outlet_id = $1`, [outletId]).catch(() => undefined);
+    await client.query(`DELETE FROM payment_methods WHERE outlet_id = $1`, [outletId]).catch(() => undefined);
+    await client.query(`DELETE FROM bank_accounts WHERE outlet_id = $1`, [outletId]).catch(() => undefined);
+    await client.query(`DELETE FROM offers WHERE outlet_id = $1`, [outletId]).catch(() => undefined);
+    await client.query(`DELETE FROM activity WHERE outlet_id = $1`, [outletId]);
+    await client.query(`DELETE FROM queries WHERE outlet_id = $1`, [outletId]).catch(() => undefined);
+    await client.query(`DELETE FROM files WHERE outlet_id = $1`, [outletId]).catch(() => undefined);
+
+    // Deactivate / detach people tied only to this dealer settings row.
+    await client.query(
+      `UPDATE users SET active = false, outlet_id = NULL
+       WHERE settings_id = $1 AND role <> 'super_admin'`,
+      [settingsId],
+    );
+
+    await client.query(`DELETE FROM outlets WHERE id = $1`, [outletId]);
+
+    const leftover = await client.query(`SELECT id FROM outlets WHERE settings_id = $1 LIMIT 1`, [settingsId]);
+    if (!leftover.rows.length) {
+      await client.query(
+        `DELETE FROM products WHERE settings_id = $1`,
+        [settingsId],
+      ).catch(() => undefined);
+      await client.query(`DELETE FROM users WHERE settings_id = $1 AND role <> 'super_admin'`, [settingsId]);
+      await client.query(`DELETE FROM settings WHERE id = $1`, [settingsId]);
+    }
+
+    await client.query("COMMIT");
+    res.json({ ok: true, id: outletId, name: outlet.name });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}));
+
 app.get("/api/admin/users", wrap(async (req, res) => {
   requireSuper(req.user);
   const { rows } = await pool.query(
-    `SELECT u.*, '{}'::uuid[] AS outlet_ids
+    `SELECT u.*,
+            s.business_type,
+            s.business_name,
+            s.office_address,
+            '{}'::uuid[] AS outlet_ids
      FROM users u
+     LEFT JOIN settings s ON s.id = u.settings_id
      WHERE u.role = 'attendance'
      ORDER BY u.name`,
   );
@@ -901,19 +1021,54 @@ app.post("/api/admin/users", wrap(async (req, res) => {
   if (taken.rows.length) throw bad("That mobile is already in use.");
   const hash = await bcrypt.hash(password, 10);
   if (role === "attendance") {
-    const user = await pool.query(
-      `INSERT INTO users (
-         settings_id, outlet_id, role, staff_type, name, phone, email, password_hash, designation, active
-       ) VALUES (NULL, NULL, 'attendance', NULL, $1, $2, $3, $4, $5, true)
-       RETURNING id`,
-      [name, phone, email || null, hash, designation],
-    );
-    await pool.query(
-      `INSERT INTO activity (outlet_id, actor_id, action, detail, target_table, target_id)
-       VALUES (NULL, $1, 'created', $2, 'users', $3)`,
-      [req.user.id, `${designation} ${name}`, user.rows[0].id],
-    );
-    res.status(201).json({ id: user.rows[0].id, outletId: null });
+    const business = businessFieldsFromBody(req.body);
+    requireBusinessProfile(business);
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const settings = await client.query(
+        `INSERT INTO settings (
+           auto_approve_below, variance_alert, business_type, business_name, office_address, tenant_kind
+         ) VALUES (500, 200, $1, $2, $3, 'attendance_business')
+         RETURNING id`,
+        [business.businessType, business.businessName, business.officeAddress],
+      );
+      const settingsId = settings.rows[0].id;
+      const codeBase = business.businessName.replace(/[^a-z0-9]/gi, "").toUpperCase().slice(0, 8) || "BIZ";
+      const code = `${codeBase}`.slice(0, 12);
+      const outlet = await client.query(
+        `INSERT INTO outlets (settings_id, name, code, address, business_type)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id`,
+        [settingsId, business.businessName, code, business.officeAddress, business.businessType],
+      );
+      const user = await client.query(
+        `INSERT INTO users (
+           settings_id, outlet_id, role, staff_type, name, phone, email, password_hash, designation, active
+         ) VALUES ($1, NULL, 'attendance', NULL, $2, $3, $4, $5, $6, true)
+         RETURNING id`,
+        [settingsId, name, phone, email || null, hash, designation],
+      );
+      await client.query(
+        `INSERT INTO activity (outlet_id, actor_id, action, detail, target_table, target_id)
+         VALUES ($1, $2, 'created', $3, 'users', $4)`,
+        [outlet.rows[0].id, req.user.id, `${designation} ${name}`, user.rows[0].id],
+      );
+      await client.query("COMMIT");
+      res.status(201).json({
+        id: user.rows[0].id,
+        dealerId: settingsId,
+        outletId: outlet.rows[0].id,
+        businessType: business.businessType,
+        businessName: business.businessName,
+        officeAddress: business.officeAddress,
+      });
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
     return;
   }
   const requestedOutlet = String(req.body?.outletId ?? "").trim();

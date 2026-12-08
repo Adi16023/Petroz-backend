@@ -136,6 +136,10 @@ ALTER TABLE settings ADD COLUMN IF NOT EXISTS company_image text;
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS banner_image text;
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS desk jsonb NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS prefs jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS business_type text;
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS business_name text;
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS office_address text;
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS tenant_kind text;
 
 CREATE TABLE IF NOT EXISTS outlets (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
