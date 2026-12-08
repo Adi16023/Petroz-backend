@@ -278,7 +278,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     let status = req.body?.status && STATUSES.includes(req.body.status) ? req.body.status : "open";
     const isAdvance = kind === "payment" && req.body?.category === "advance";
     if (kind === "expense" || isAdvance) {
-      if (["owner", "manager", "super_admin"].includes(req.user.role)) status = "approved";
+      if (["owner", "manager", "super_admin", "attendance"].includes(req.user.role)) status = "approved";
       else if (req.user.role === "staff") status = "pending";
     }
     const amount = money(req.body?.amount);
@@ -911,7 +911,8 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     let passwordHash = null;
     let designation = blank(req.body?.designation);
     if (role === "staff" || role === "manager") {
-      if (!["owner", "super_admin"].includes(req.user.role)) throw bad("You cannot add staff.", 403);
+      // Attendance tenants manage their own workforce; pump desks stay owner/super_admin only.
+      if (!["owner", "super_admin", "attendance"].includes(req.user.role)) throw bad("You cannot add staff.", 403);
       if (!digits) throw bad("Mobile is required.");
       const password = String(req.body?.password ?? "");
       if (password.length < 4) throw bad("Password must be at least 4 characters.");
