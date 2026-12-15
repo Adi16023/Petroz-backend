@@ -134,7 +134,7 @@ function amountMap(source) {
     if (!/^[a-z][a-z0-9_]{0,31}$/.test(key)) continue;
     out[key] = num(value) ?? 0;
   }
-  for (const key of ["cash", "card", "upi", "credit", "fleet", "temp_credit", "other"]) {
+  for (const key of ["cash", "card", "upi", "pos", "credit", "fleet", "temp_credit", "other"]) {
     if (out[key] == null) out[key] = 0;
   }
   return out;

@@ -396,7 +396,8 @@ async function ensurePaymentMethods(outletId) {
        ('upi', 'UPI', 3),
        ('card', 'Card', 4),
        ('fleet', 'Fleet Card', 5),
-       ('temp_credit', 'Temporary Credit', 6)
+       ('temp_credit', 'Temporary Credit', 6),
+       ('pos', 'POS', 7)
      ) AS v(code, name, sort)
      ON CONFLICT (outlet_id, code) DO NOTHING`,
     [outletId],
@@ -1582,7 +1583,7 @@ app.get("/api/dsr", wrap(async (req, res) => {
       fuel: sum(sales.filter((row) => row.product_kind === "fuel")),
       shop: sum(sales.filter((row) => row.product_kind === "lube" || row.product_kind === "fmcg")),
       cash: sum(sales.filter((row) => row.mode === "cash")),
-      digital: sum(sales.filter((row) => row.mode === "upi" || row.mode === "card")),
+      digital: sum(sales.filter((row) => row.mode === "upi" || row.mode === "pos" || row.mode === "card")),
       credit: sum(sales.filter((row) => row.mode === "credit")),
       otherIncome: sum(sales.filter((row) => row.category === "other_income")),
     },

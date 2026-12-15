@@ -774,7 +774,8 @@ CROSS JOIN (
     ('upi', 'UPI', 3),
     ('card', 'Card', 4),
     ('fleet', 'Fleet Card', 5),
-    ('temp_credit', 'Temporary Credit', 6)
+    ('temp_credit', 'Temporary Credit', 6),
+    ('pos', 'POS', 7)
 ) AS v(code, name, sort)
 ON CONFLICT (outlet_id, code) DO NOTHING;
 

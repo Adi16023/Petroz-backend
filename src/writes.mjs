@@ -9,7 +9,7 @@ import { assertCashierIds, assertShiftCashiers } from "./shift-cashiers.mjs";
 import { refreshShiftFuelRates } from "./shift-fuel-rates.mjs";
 import { assertLinkedShiftDsrEditable, assertShiftDsrEditable } from "./shift-dsr-lock.mjs";
 
-const PAY_MODES = ["cash", "upi", "card", "credit", "neft", "rtgs", "imps", "cheque", "bank"];
+const PAY_MODES = ["cash", "upi", "pos", "card", "credit", "neft", "rtgs", "imps", "cheque", "bank"];
 const STAFF_TYPES = ["cashier", "pump_boy", "supervisor", "air_boy", "dsm", "custom"];
 const STAFF_LABEL = {
   cashier: "Cashier",
