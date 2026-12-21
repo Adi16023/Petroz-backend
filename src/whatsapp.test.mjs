@@ -238,6 +238,30 @@ test("templates: sending is checked against Meta's list, and a super admin can l
     assert.equal(posted[0].url, "https://graph.facebook.com/v23.0/waba1/message_templates");
     assert.equal(posted[0].body.category, "UTILITY");
     assert.equal(posted[0].body.components[0].example.body_text[0].length, 5);
+
+    // Add template form: validated, then sent to Meta as given
+    const add = (body) => fetch(`${base}/api/admin/whatsapp/templates`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const good = { name: "petrozz_receipt", language: "en", category: "utility", body: "Hello {{1}}, we got ₹{{2}}. Thank you.", examples: ["Ravi", "500"], footer: "Petrozz" };
+    for (const [patch, rx] of [
+      [{ name: "Bad Name" }, /Name must be/],
+      [{ body: "{{1}} paid ₹{{2}}" }, /starts or ends with a variable/],
+      [{ body: "Hi {{1}}, paid {{3}} ok" }, /in order/],
+      [{ examples: ["Ravi"] }, /sample value/],
+      [{ category: "AUTH" }, /Utility or Marketing/],
+    ]) {
+      const bad400 = await add({ ...good, ...patch });
+      assert.equal(bad400.status, 400);
+      assert.match((await bad400.json()).error, rx);
+    }
+    calls.length = 0;
+    const ok = await add(good);
+    assert.equal(ok.status, 201);
+    const sent = calls.find((c) => c.method === "POST");
+    assert.equal(sent.body.name, "petrozz_receipt");
+    assert.deepEqual(sent.body.components.map((c) => c.type), ["BODY", "FOOTER"]);
+    assert.deepEqual(sent.body.components[0].example.body_text, [["Ravi", "500"]]);
+    role = "owner";
+    assert.equal((await add(good)).status, 403);
   } finally {
     server?.close();
     await db.close();

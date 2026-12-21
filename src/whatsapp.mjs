@@ -36,7 +36,7 @@ export function templateDefinitions(cfg) {
     {
       key: "bill",
       name: cfg.billTemplate,
-      text: "Hello {{1}}, thank you for visiting {{2}}. Your bill {{3}} for ₹{{4}} is ready: {{5}}",
+      text: "Hello {{1}}, thank you for visiting {{2}}. Your bill {{3}} for ₹{{4}} is ready to view: {{5}} Thank you.",
       example: ["Ravi", "Bright Fuel Station", "OUT-00001", "1,250", "https://petrozz.fintoz.co/bill/abc123"],
     },
   ];
@@ -49,6 +49,45 @@ export function templateCreateBody(def, language) {
     category: "UTILITY",
     components: [{ type: "BODY", text: def.text, example: { body_text: [def.example] } }],
   };
+}
+
+const CATEGORIES = ["UTILITY", "MARKETING"];
+
+/** Check a template someone typed into the Add template form, with messages written for that person. */
+export function validateTemplateInput(input, bad) {
+  const b = input && typeof input === "object" ? input : {};
+  const name = String(b.name ?? "").trim();
+  if (!/^[a-z][a-z0-9_]{2,100}$/.test(name)) throw bad("Name must be 3 or more characters: lowercase letters, numbers and underscores, starting with a letter.");
+  const language = String(b.language ?? "").trim();
+  if (!/^[a-z]{2}(_[A-Z]{2})?$/.test(language)) throw bad("Pick a language.");
+  const category = String(b.category ?? "").toUpperCase();
+  if (!CATEGORIES.includes(category)) throw bad("Category must be Utility or Marketing.");
+  const body = String(b.body ?? "").trim();
+  if (!body) throw bad("Write the message text.");
+  if (body.length > 1024) throw bad("The message can be at most 1024 characters.");
+  const found = [...body.matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map((m) => Number(m[1]));
+  const count = new Set(found).size;
+  for (let i = 1; i <= count; i += 1) if (!found.includes(i)) throw bad("Variables must be numbered {{1}}, {{2}}, {{3}} in order, with none skipped.");
+  if (/\{\{|\}\}/.test(body.replace(/\{\{\s*\d+\s*\}\}/g, ""))) throw bad("Use variables only as {{1}}, {{2}} and so on.");
+  if (count > 10) throw bad("Use at most 10 variables.");
+  if (/^\s*\{\{/.test(body) || /\}\}\s*$/.test(body)) throw bad("Meta does not accept a message that starts or ends with a variable. Add some words before the first and after the last variable.");
+  const normalized = body.replace(/\{\{\s*(\d+)\s*\}\}/g, "{{$1}}");
+  const examples = Array.isArray(b.examples) ? b.examples.map((x) => String(x ?? "").trim()) : [];
+  if (count && (examples.length < count || examples.slice(0, count).some((x) => !x))) throw bad("Add a sample value for every variable. Meta uses them to review the template.");
+  const header = String(b.header ?? "").trim();
+  const footer = String(b.footer ?? "").trim();
+  if (header.length > 60) throw bad("The header can be at most 60 characters.");
+  if (footer.length > 60) throw bad("The footer can be at most 60 characters.");
+  if (/\{\{/.test(header) || /\{\{/.test(footer)) throw bad("Variables are only allowed in the message text.");
+  return { name, language, category, body: normalized, examples: examples.slice(0, count).map((x) => x.slice(0, 200)), header, footer, count };
+}
+
+export function templateFromInput(t) {
+  const components = [];
+  if (t.header) components.push({ type: "HEADER", format: "TEXT", text: t.header });
+  components.push(t.count ? { type: "BODY", text: t.body, example: { body_text: [t.examples] } } : { type: "BODY", text: t.body });
+  if (t.footer) components.push({ type: "FOOTER", text: t.footer });
+  return { name: t.name, language: t.language, category: t.category, components };
 }
 
 async function graph(cfg, fetchImpl, path, init = {}) {
@@ -71,6 +110,7 @@ export async function listTemplates(cfg, fetchImpl) {
     language: t.language,
     status: t.status,
     category: t.category,
+    quality: t.quality_score?.score ?? "",
     rejectedReason: t.rejected_reason && t.rejected_reason !== "NONE" ? t.rejected_reason : "",
     body: (t.components ?? []).find((c) => c.type === "BODY")?.text ?? "",
   }));
@@ -309,9 +349,23 @@ export function registerWhatsapp(app, { pool, wrap, bad, requireSuper, env = pro
     const wanted = templateDefinitions(cfg).map((def) => {
       const mine = templates.filter((t) => t.name === def.name);
       const current = mine.find((t) => t.language === cfg.language);
-      return { key: def.key, name: def.name, language: cfg.language, text: def.text, status: current ? current.status : mine.length ? "WRONG_LANGUAGE" : "MISSING", foundLanguages: mine.map((t) => t.language) };
+      return { key: def.key, name: def.name, language: cfg.language, text: def.text, example: def.example, status: current ? current.status : mine.length ? "WRONG_LANGUAGE" : "MISSING", foundLanguages: mine.map((t) => t.language) };
     });
     res.json({ language: cfg.language, wanted, templates });
+  }));
+
+  app.post("/api/admin/whatsapp/templates", wrap(async (req, res) => {
+    requireSuper(req.user);
+    res.set("Cache-Control", "no-store");
+    const cfg = config(env);
+    if (!canManageTemplates(cfg)) throw bad("Set WHATSAPP_BUSINESS_ACCOUNT_ID and WHATSAPP_ACCESS_TOKEN to manage templates.", 503);
+    const input = validateTemplateInput(req.body, bad);
+    const created = await graph(cfg, fetchImpl, `${cfg.businessAccountId}/message_templates`, { method: "POST", body: JSON.stringify(templateFromInput(input)) });
+    if (!created.ok) {
+      throw bad(String(created.data?.error?.error_user_msg || created.data?.error?.message || `Meta returned ${created.status}.`).slice(0, 400), 422);
+    }
+    templateCache = { at: 0, list: null };
+    res.status(201).json({ id: created.data?.id ?? "", status: created.data?.status ?? "PENDING", category: created.data?.category ?? input.category });
   }));
 
   app.post("/api/admin/whatsapp/templates/setup", wrap(async (req, res) => {

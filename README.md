@@ -146,4 +146,4 @@ One Petrozz business number sends credit reminders and bills for every dealer. E
 - `GET /api/whatsapp/status` → `{ enabled }`; `POST /api/whatsapp/credit-reminder` `{ outletId, name, phone, outstanding, overdue }`; `POST /api/whatsapp/bill` `{ outletId, billId, phone? }`; `GET /api/whatsapp/messages?outletId=` (last 100 with delivery status).
 - Create these two **Utility** templates in WhatsApp Manager (language English), with exactly these names and variable order:
   - `petrozz_credit_reminder`: `Hello {{1}}, this is a reminder from {{2}}. Your outstanding balance is ₹{{3}}, of which ₹{{4}} is overdue. Please settle at the earliest. Thank you.`
-  - `petrozz_bill`: `Hello {{1}}, thank you for visiting {{2}}. Your bill {{3}} for ₹{{4}} is ready: {{5}}`
+  - `petrozz_bill`: `Hello {{1}}, thank you for visiting {{2}}. Your bill {{3}} for ₹{{4}} is ready to view: {{5}} Thank you.` (Meta rejects a message that ends with a variable, hence the closing words.)
