@@ -7,6 +7,7 @@ import { registerShiftEntry } from "./shift-entry.mjs";
 import { registerExpenseCategories } from "./expense-categories.mjs";
 import { assertCashierIds, assertShiftCashiers } from "./shift-cashiers.mjs";
 import { refreshShiftFuelRates } from "./shift-fuel-rates.mjs";
+import { assertPunchAllowed, fenceOf, judgePunch, parseGeoBody, validPoint } from "./geofence.mjs";
 import { assertLinkedShiftDsrEditable, assertShiftDsrEditable } from "./shift-dsr-lock.mjs";
 
 const PAY_MODES = ["cash", "upi", "pos", "card", "credit", "neft", "rtgs", "imps", "cheque", "bank"];
@@ -1570,19 +1571,31 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     const outlet = await assertOutlet(pool, req.user, req.body?.outletId);
     const party = req.body?.partyId || req.user.id;
     const checkIn = punchAt(req.body?.at);
+    const manual = Boolean(req.body?.manual);
+    const fence = fenceOf(outlet);
+    const lat = req.body?.lat == null ? null : Number(req.body.lat);
+    const lng = req.body?.lng == null ? null : Number(req.body.lng);
+    const accuracy = req.body?.accuracy == null ? null : Number(req.body.accuracy);
+    const verdict = manual ? null : judgePunch({ fence, lat, lng, accuracy, mocked: req.body?.mocked === true });
+    if (verdict) assertPunchAllowed(fence, verdict);
+    const hasPoint = lat != null && lng != null && validPoint(lat, lng);
     const { rows } = await pool.query(
-      `INSERT INTO attendance (user_id, outlet_id, check_in, gps_ok, geofence_ok, selfie, spoof, device, manual_by)
-       VALUES ($1, $2, $3, $4, $5, $6, false, $7, $8)
+      `INSERT INTO attendance (user_id, outlet_id, check_in, gps_ok, geofence_ok, selfie, spoof, device, manual_by, lat, lng, gps_accuracy)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
        RETURNING id`,
       [
         party,
         outlet.id,
         checkIn.toISOString(),
-        req.body?.manual ? false : true,
-        true,
-        req.body?.manual ? false : true,
-        req.body?.manual ? "Manual desk" : "This browser",
-        req.body?.manual ? req.user.id : null,
+        manual ? false : (fence ? verdict.gpsOk : true),
+        manual ? true : verdict.geofenceOk,
+        !manual,
+        verdict ? verdict.spoof : false,
+        manual ? "Manual desk" : (String(req.body?.device ?? "").trim().slice(0, 80) || "This browser"),
+        manual ? req.user.id : null,
+        !manual && hasPoint ? lat : null,
+        !manual && hasPoint ? lng : null,
+        !manual && hasPoint && Number.isFinite(accuracy) ? accuracy : null,
       ],
     );
     await log(req.user, outlet.id, "check-in", req.body?.manual ? "Manual check-in" : "GPS check-in", "attendance", rows[0].id);
@@ -2239,7 +2252,12 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     const profileKeys = ["city", "state", "pincode", "businessType", "opensAt", "closesAt", "openDays", "bill", "messages", "dealerName", "email"];
     const touchesStation = stationKeys.some((key) => Object.prototype.hasOwnProperty.call(body, key));
     const touchesProfile = profileKeys.some((key) => Object.prototype.hasOwnProperty.call(body, key));
-    if (!touchesBrand && !touchesStation && !touchesProfile) throw bad("Nothing to save.");
+    const touchesGeo = Object.prototype.hasOwnProperty.call(body, "geo");
+    if (!touchesBrand && !touchesStation && !touchesProfile && !touchesGeo) throw bad("Nothing to save.");
+    if (touchesGeo && !["owner", "super_admin", "manager"].includes(req.user.role)) {
+      throw bad("Only the dealer or a manager can set the check-in area.", 403);
+    }
+    const geo = touchesGeo ? parseGeoBody(body.geo) : null;
     if (touchesBrand && req.user.role !== "owner" && req.user.role !== "super_admin") {
       throw bad("The dealer sets the company.", 403);
     }
@@ -2299,6 +2317,13 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
         nextNo,
       ],
     );
+    if (touchesGeo) {
+      await pool.query(
+        `UPDATE outlets SET geo_lat = $2, geo_lng = $3, geo_radius = $4, geo_enforce = $5 WHERE id = $1`,
+        [outlet.id, geo?.lat ?? null, geo?.lng ?? null, geo?.radius ?? null, geo?.enforce ?? false],
+      );
+      await log(req.user, outlet.id, "updated", geo ? `Check-in area set (${geo.radius} m${geo.enforce ? ", enforced" : ""})` : "Check-in area removed", "outlets", outlet.id);
+    }
     if (touchesProfile) {
       const days = Array.isArray(body.openDays) ? body.openDays.slice(0, 7).map((day) => day === true) : [];
       while (days.length < 7) days.push(false);
@@ -2350,7 +2375,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
         );
       }
     }
-    await log(req.user, outlet.id, "updated", touchesStation || touchesProfile ? "Outlet saved" : (brand ? `Company set to ${brand}` : "Company cleared"), "outlets", outlet.id);
+    await log(req.user, outlet.id, "updated", touchesStation || touchesProfile || touchesGeo ? "Outlet saved" : (brand ? `Company set to ${brand}` : "Company cleared"), "outlets", outlet.id);
     res.json({ id: outlet.id, brand: touchesBrand ? brand || null : outlet.brand ?? null });
   }));
 

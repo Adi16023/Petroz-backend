@@ -105,7 +105,8 @@ export async function assertOutlet(pool, user, outletId) {
     throw error;
   }
   const { rows } = await pool.query(
-    `SELECT id, settings_id, name, code, brand, address, city, state, pincode, phone, gstin, owner_whatsapp, next_bill_no, bill
+    `SELECT id, settings_id, name, code, brand, address, city, state, pincode, phone, gstin, owner_whatsapp, next_bill_no, bill,
+            geo_lat, geo_lng, geo_radius, geo_enforce
      FROM outlets WHERE id = $1`,
     [outletId],
   );
