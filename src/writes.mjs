@@ -2262,8 +2262,8 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     const touchesProfile = profileKeys.some((key) => Object.prototype.hasOwnProperty.call(body, key));
     const touchesGeo = Object.prototype.hasOwnProperty.call(body, "geo");
     if (!touchesBrand && !touchesStation && !touchesProfile && !touchesGeo) throw bad("Nothing to save.");
-    if (touchesGeo && !["owner", "super_admin", "manager"].includes(req.user.role)) {
-      throw bad("Only the dealer or a manager can set the check-in area.", 403);
+    if (touchesGeo && !["owner", "super_admin", "manager", "admin", "hr"].includes(req.user.role)) {
+      throw bad("Only the dealer, a manager, an admin or HR can set the check-in area.", 403);
     }
     const geo = touchesGeo ? parseGeoBody(body.geo) : null;
     if (touchesBrand && req.user.role !== "owner" && req.user.role !== "super_admin") {
