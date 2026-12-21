@@ -2424,8 +2424,8 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     const hasCompany = req.body != null && Object.prototype.hasOwnProperty.call(req.body, "companyImage");
     const hasBanner = req.body != null && Object.prototype.hasOwnProperty.call(req.body, "bannerImage");
     if (hasCompany || hasBanner) {
-      if (req.user.role !== "owner") throw bad("The dealer saves the bill images.", 403);
-      if (!req.user.settings_id) throw bad("Pick a dealer first.");
+      if (!["owner", "admin"].includes(req.user.role)) throw bad("Only the account owner saves the company images.", 403);
+      if (!req.user.settings_id) throw bad("Save the business profile in Settings first, then add the images.");
       const company = hasCompany ? storedImage(req.body.companyImage, "Company image") : null;
       const banner = hasBanner ? storedImage(req.body.bannerImage, "Banner image") : null;
       await pool.query(
