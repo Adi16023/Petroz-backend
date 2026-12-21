@@ -137,3 +137,13 @@ Saving an open entry uses the current fuel product price and never writes a stal
 Open and upcoming entry responses always use current product prices, not historical sale rates or timestamp-based guesses. Closing stores `entry.fuelRates` per nozzle, including assigned nozzles without sales. Closed-entry saves ignore client-supplied rates and retain these snapshots (or stored sale-line rates for older shifts). Product prices are locked during saving/closing so the saved rates and fuel sale amounts remain consistent.
 
 Pump saves reuse existing active fuel products rather than creating a separate zero-priced product with the same name. Updating a fuel selling price also updates matching dealer fuel records (including regular Petrol/MS and Diesel/HSD aliases), so nozzles linked to older duplicate records receive the new price. Branded grades remain separate and closed shift snapshots are unchanged. For already divergent duplicate prices, re-save the intended rate after deploying this fix.
+
+## WhatsApp (Cloud API)
+
+One Petrozz business number sends credit reminders and bills for every dealer. Environment variables are in `.env.example`; run `npm run db:migrate` once for the `whatsapp_messages` table.
+
+- Webhook (Meta > WhatsApp > Configuration): callback URL `https://<service>.onrender.com/api/public/whatsapp/webhook`, verify token = `WHATSAPP_VERIFY_TOKEN`. Subscribe to the `messages` field. POSTs are accepted only with a valid `X-Hub-Signature-256` (app secret).
+- `GET /api/whatsapp/status` → `{ enabled }`; `POST /api/whatsapp/credit-reminder` `{ outletId, name, phone, outstanding, overdue }`; `POST /api/whatsapp/bill` `{ outletId, billId, phone? }`; `GET /api/whatsapp/messages?outletId=` (last 100 with delivery status).
+- Create these two **Utility** templates in WhatsApp Manager (language English), with exactly these names and variable order:
+  - `petrozz_credit_reminder`: `Hello {{1}}, this is a reminder from {{2}}. Your outstanding balance is ₹{{3}}, of which ₹{{4}} is overdue. Please settle at the earliest. Thank you.`
+  - `petrozz_bill`: `Hello {{1}}, thank you for visiting {{2}}. Your bill {{3}} for ₹{{4}} is ready: {{5}}`

@@ -1,0 +1,157 @@
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import express from "express";
+import { PGlite } from "@electric-sql/pglite";
+import { cleanParam, normalizePhone, registerPublicWhatsapp, registerWhatsapp, templatePayload, validSignature } from "./whatsapp.mjs";
+
+test("phone numbers and template values are cleaned for the Cloud API", () => {
+  assert.equal(normalizePhone("98765 43210"), "919876543210");
+  assert.equal(normalizePhone("+91 98765-43210"), "919876543210");
+  assert.equal(normalizePhone("09876543210"), "919876543210");
+  assert.equal(normalizePhone("12345"), null);
+  assert.equal(cleanParam("a\n\nb   c\t"), "a b c");
+  assert.equal(cleanParam("  "), "-");
+  const payload = templatePayload("919876543210", "petrozz_bill", "en", ["Ravi", "Bright Fuel"]);
+  assert.equal(payload.template.components[0].parameters[1].text, "Bright Fuel");
+});
+
+test("webhook signature check", () => {
+  const body = Buffer.from('{"a":1}');
+  const good = `sha256=${createHmac("sha256", "s3cret").update(body).digest("hex")}`;
+  assert.equal(validSignature(body, good, "s3cret"), true);
+  assert.equal(validSignature(body, good, "other"), false);
+  assert.equal(validSignature(body, "sha256=00", "s3cret"), false);
+  assert.equal(validSignature(body, good, ""), false);
+});
+
+test("webhook verifies, tracks delivery receipts in order, logs replies; sending logs and reports failures", async () => {
+  const db = new PGlite();
+  const outletId = "00000000-0000-4000-8000-000000000002";
+  const userId = "00000000-0000-4000-8000-000000000004";
+  const sent = [];
+  let server;
+  try {
+    await db.exec(`
+      CREATE TABLE users (id uuid PRIMARY KEY);
+      CREATE TABLE outlets (id uuid PRIMARY KEY, name text);
+      CREATE TABLE billing (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), outlet_id uuid, bill_no text, customer_name text, mobile text, total numeric, public_token text, cancelled_at timestamptz);
+      INSERT INTO users VALUES ('${userId}');
+      INSERT INTO outlets VALUES ('${outletId}', 'Test Station');
+      INSERT INTO billing (outlet_id, bill_no, customer_name, mobile, total, public_token) VALUES ('${outletId}', 'OUT-1', 'Ravi', '9876543210', 1250.5, '${"a".repeat(64)}');
+    `);
+    await db.exec(readFileSync(new URL("../db/whatsapp.sql", import.meta.url), "utf8"));
+    const pool = { query: (sql, params) => db.query(sql, params) };
+    const bad = (message, status = 400) => Object.assign(new Error(message), { status });
+    const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
+    const env = { WHATSAPP_VERIFY_TOKEN: "tok", WHATSAPP_APP_SECRET: "s3cret", WHATSAPP_ACCESS_TOKEN: "at", WHATSAPP_PHONE_NUMBER_ID: "555" };
+    let graph = { ok: true, status: 200, body: { messages: [{ id: "wamid.AAA" }] } };
+    const fetchImpl = async (url, init) => {
+      sent.push({ url, body: JSON.parse(init.body), auth: init.headers.Authorization });
+      return { ok: graph.ok, status: graph.status, json: async () => graph.body };
+    };
+
+    const app = express();
+    app.use(express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } }));
+    registerPublicWhatsapp(app, { pool, wrap, env, log: { error() {} } });
+    app.use("/api", (req, _res, next) => { req.user = { id: userId, role: "owner" }; next(); });
+    // The real outlet check needs the full schema; the send routes are what is under test here.
+    const outletAccess = async (db2, _user, id) => {
+      const { rows } = await db2.query(`SELECT id, name FROM outlets WHERE id = $1`, [id]);
+      if (!rows.length) throw bad("Outlet not found.", 404);
+      return rows[0];
+    };
+    registerWhatsapp(app, { pool, wrap, bad, env, fetchImpl, outletAccess });
+    app.use((error, _req, res, _next) => res.status(error.status || 500).json({ error: error.message }));
+    server = app.listen(0);
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    // GET verification
+    let r = await fetch(`${base}/api/public/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=tok&hub.challenge=12345`);
+    assert.equal(r.status, 200);
+    assert.equal(await r.text(), "12345");
+    r = await fetch(`${base}/api/public/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=1`);
+    assert.equal(r.status, 403);
+
+    // Pretend a message was sent, then replay receipts out of order
+    await db.query(`INSERT INTO whatsapp_messages (direction, outlet_id, kind, phone, wamid, status) VALUES ('out', $1, 'bill', '919876543210', 'wamid.AAA', 'sent')`, [outletId]);
+    const post = (payload, secret = "s3cret") => {
+      const raw = JSON.stringify(payload);
+      return fetch(`${base}/api/public/whatsapp/webhook`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Hub-Signature-256": `sha256=${createHmac("sha256", secret).update(raw).digest("hex")}` },
+        body: raw,
+      });
+    };
+    const status = (s) => ({ entry: [{ changes: [{ value: { metadata: { phone_number_id: "555" }, statuses: [{ id: "wamid.AAA", status: s }] } }] }] });
+    assert.equal((await post(status("read"))).status, 200);
+    assert.equal((await post(status("delivered"))).status, 200);
+    assert.equal((await db.query(`SELECT status FROM whatsapp_messages WHERE wamid='wamid.AAA'`)).rows[0].status, "read");
+    assert.equal((await post(status("read"), "wrong-secret")).status, 403);
+
+    const reply = { entry: [{ changes: [{ value: { metadata: { phone_number_id: "555" }, messages: [{ id: "wamid.IN1", from: "919876543210", type: "text", text: { body: "Thanks" } }] } }] }] };
+    assert.equal((await post(reply)).status, 200);
+    assert.equal((await post(reply)).status, 200);
+    const inbound = (await db.query(`SELECT body, status FROM whatsapp_messages WHERE direction='in'`)).rows;
+    assert.deepEqual(inbound, [{ body: "Thanks", status: "received" }]);
+
+    // A call for another phone number is ignored
+    const other = { entry: [{ changes: [{ value: { metadata: { phone_number_id: "999" }, messages: [{ id: "wamid.IN2", from: "1", type: "text", text: { body: "x" } }] } }] }] };
+    await post(other);
+    assert.equal((await db.query(`SELECT count(*)::int AS n FROM whatsapp_messages WHERE direction='in'`)).rows[0].n, 1);
+
+    // Sending a credit reminder
+    const call = (path, body) => fetch(`${base}${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    graph = { ok: true, status: 200, body: { messages: [{ id: "wamid.REM" }] } };
+    r = await call("/api/whatsapp/credit-reminder", { outletId, name: "Ravi", phone: "98765 43210", outstanding: 15000, overdue: 4000 });
+    assert.equal(r.status, 200);
+    assert.equal(sent[0].url, "https://graph.facebook.com/v23.0/555/messages");
+    assert.equal(sent[0].auth, "Bearer at");
+    assert.equal(sent[0].body.to, "919876543210");
+    assert.deepEqual(sent[0].body.template.components[0].parameters.map((p) => p.text), ["Ravi", "Test Station", "15,000", "4,000"]);
+    assert.equal((await db.query(`SELECT status FROM whatsapp_messages WHERE wamid='wamid.REM'`)).rows[0].status, "sent");
+
+    // A bill goes out with its public link
+    const billId = (await db.query(`SELECT id FROM billing`)).rows[0].id;
+    graph = { ok: true, status: 200, body: { messages: [{ id: "wamid.BILL" }] } };
+    r = await call("/api/whatsapp/bill", { outletId, billId });
+    assert.equal(r.status, 200);
+    const params = sent[1].body.template.components[0].parameters.map((p) => p.text);
+    assert.deepEqual(params.slice(0, 4), ["Ravi", "Test Station", "OUT-1", "1,250.5"]);
+    assert.equal(params[4], `https://petrozz.fintoz.co/bill/${"a".repeat(64)}`);
+    assert.equal(sent[1].body.to, "919876543210");
+
+    // Meta refuses: the message is logged as failed and the caller sees why
+    graph = { ok: false, status: 400, body: { error: { message: "Template does not exist" } } };
+    r = await call("/api/whatsapp/credit-reminder", { outletId, name: "Ravi", phone: "9876543210", outstanding: 100 });
+    assert.equal(r.status, 502);
+    assert.match((await r.json()).error, /Template does not exist/);
+    assert.equal((await db.query(`SELECT status, error FROM whatsapp_messages WHERE direction='out' AND wamid IS NULL`)).rows[0].status, "failed");
+
+    // Bad input never reaches Meta
+    const before = sent.length;
+    assert.equal((await call("/api/whatsapp/credit-reminder", { outletId, name: "Ravi", phone: "123", outstanding: 100 })).status, 400);
+    assert.equal((await call("/api/whatsapp/credit-reminder", { outletId, name: "Ravi", phone: "9876543210", outstanding: 0 })).status, 400);
+    assert.equal(sent.length, before);
+
+    // Not configured: sending is refused, status says so
+    const bare = express();
+    bare.use(express.json());
+    bare.use((req, _res, next) => { req.user = { id: userId }; next(); });
+    registerWhatsapp(bare, { pool, wrap, bad, env: {}, fetchImpl, outletAccess });
+    bare.use((error, _req, res, _next) => res.status(error.status || 500).json({ error: error.message }));
+    const bareServer = bare.listen(0);
+    try {
+      const b2 = `http://127.0.0.1:${bareServer.address().port}`;
+      assert.deepEqual(await (await fetch(`${b2}/api/whatsapp/status`)).json(), { enabled: false });
+      const refused = await fetch(`${b2}/api/whatsapp/credit-reminder`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ outletId, name: "R", phone: "9876543210", outstanding: 5 }) });
+      assert.equal(refused.status, 503);
+    } finally {
+      bareServer.close();
+    }
+  } finally {
+    server?.close();
+    await db.close();
+  }
+});

@@ -17,6 +17,7 @@ import { registerOffers } from "./offers.mjs";
 import { registerBlog, registerPublicBlog } from "./blog.mjs";
 import { registerPublicVideoTutorials, registerVideoTutorials } from "./video-tutorials.mjs";
 import { registerPublicSeo, registerSeo } from "./seo.mjs";
+import { registerPublicWhatsapp, registerWhatsapp } from "./whatsapp.mjs";
 import { registerStockAudits } from "./stock-audits.mjs";
 import { withDocumentCashiers } from "./shift-cashiers.mjs";
 import { shiftReadingQty } from "./shift-readings.mjs";
@@ -222,7 +223,8 @@ function bad(message, status = 400) {
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: "12mb" }));
+// rawBody is kept so the WhatsApp webhook signature can be checked against the exact bytes Meta sent.
+app.use(express.json({ limit: "12mb", verify: (req, _res, buf) => { req.rawBody = buf; } }));
 
 app.get("/health", (_req, res) => {
   res.json({ ok: true });
@@ -246,6 +248,7 @@ registerPublicBillPdf(app, { pool, wrap, bad });
 registerPublicBlog(app, { pool, wrap, bad });
 registerPublicVideoTutorials(app, { pool, wrap, bad });
 registerPublicSeo(app, { pool, wrap });
+registerPublicWhatsapp(app, { pool, wrap });
 app.use("/api", auth);
 
 app.get("/api/me", wrap(async (req, res) => {
@@ -2247,6 +2250,7 @@ registerWrites(app, { pool, wrap, bad, assertOutlet });
 registerBlog(app, { pool, wrap, bad, requireSuper });
 registerVideoTutorials(app, { pool, wrap, bad, requireSuper });
 registerSeo(app, { pool, wrap, bad, requireSuper });
+registerWhatsapp(app, { pool, wrap, bad });
 
 function ticketDto(row) {
   return {

@@ -1,0 +1,213 @@
+// WhatsApp Business Cloud API: one Petrozz number sends credit reminders and bills for every dealer.
+// Meta calls the webhook below with delivery receipts and replies; the app calls the /api/whatsapp routes to send.
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { assertOutlet } from "./auth.mjs";
+
+const RANK = { queued: 0, sent: 1, delivered: 2, read: 3 };
+
+export function config(env = process.env) {
+  return {
+    verifyToken: env.WHATSAPP_VERIFY_TOKEN || "",
+    appSecret: env.WHATSAPP_APP_SECRET || "",
+    accessToken: env.WHATSAPP_ACCESS_TOKEN || "",
+    phoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID || "",
+    apiVersion: env.WHATSAPP_API_VERSION || "v23.0",
+    language: env.WHATSAPP_TEMPLATE_LANGUAGE || "en",
+    reminderTemplate: env.WHATSAPP_TEMPLATE_CREDIT_REMINDER || "petrozz_credit_reminder",
+    billTemplate: env.WHATSAPP_TEMPLATE_BILL || "petrozz_bill",
+    dailyLimit: Number(env.WHATSAPP_DAILY_LIMIT_PER_OUTLET) || 300,
+    appUrl: (env.PUBLIC_APP_URL || env.FRONTEND_URL || "https://petrozz.fintoz.co").replace(/\/+$/, ""),
+  };
+}
+
+export const canSend = (cfg) => Boolean(cfg.accessToken && cfg.phoneNumberId);
+
+/** Digits only, with India's 91 added to a 10-digit number. Null when it cannot be a mobile number. */
+export function normalizePhone(value) {
+  const digits = String(value ?? "").replace(/\D/g, "");
+  const full = digits.length === 10 ? `91${digits}` : digits.length === 11 && digits.startsWith("0") ? `91${digits.slice(1)}` : digits;
+  return /^\d{11,15}$/.test(full) ? full : null;
+}
+
+/** Meta rejects template values with line breaks, tabs or long runs of spaces. */
+export function cleanParam(value) {
+  const text = String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim();
+  return (text || "-").slice(0, 400);
+}
+
+export function inr(value) {
+  return Number(value || 0).toLocaleString("en-IN", { maximumFractionDigits: 2, minimumFractionDigits: 0 });
+}
+
+export function templatePayload(to, name, language, params) {
+  return {
+    messaging_product: "whatsapp",
+    to,
+    type: "template",
+    template: {
+      name,
+      language: { code: language },
+      components: [{ type: "body", parameters: params.map((text) => ({ type: "text", text: cleanParam(text) })) }],
+    },
+  };
+}
+
+/** True when `signature` ("sha256=…") is the HMAC of the raw body under the app secret. */
+export function validSignature(rawBody, signature, secret) {
+  if (!secret || !signature || !rawBody) return false;
+  const expected = Buffer.from(`sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`);
+  const given = Buffer.from(String(signature));
+  return expected.length === given.length && timingSafeEqual(expected, given);
+}
+
+/** Apply one webhook delivery: update statuses of messages we sent and log replies. Returns counts. */
+export async function applyWebhook(pool, payload, cfg) {
+  let statuses = 0;
+  let inbound = 0;
+  for (const entry of payload?.entry ?? []) {
+    for (const change of entry?.changes ?? []) {
+      const value = change?.value;
+      if (!value) continue;
+      if (cfg.phoneNumberId && value.metadata?.phone_number_id && value.metadata.phone_number_id !== cfg.phoneNumberId) continue;
+      for (const item of value.statuses ?? []) {
+        const status = String(item.status || "");
+        if (!item.id || !["sent", "delivered", "read", "failed"].includes(status)) continue;
+        const reason = (item.errors ?? []).map((e) => e.message || e.title || e.code).filter(Boolean).join("; ").slice(0, 500);
+        const { rows } = await pool.query(`SELECT id, status FROM whatsapp_messages WHERE wamid = $1`, [item.id]);
+        if (!rows.length) continue;
+        const current = rows[0].status;
+        // Receipts can arrive out of order: never move a message backwards.
+        if (status !== "failed" && (RANK[status] ?? 0) <= (RANK[current] ?? 0)) continue;
+        if (status === "failed" && current === "read") continue;
+        await pool.query(`UPDATE whatsapp_messages SET status = $2, error = $3, updated_at = now() WHERE id = $1`, [rows[0].id, status, status === "failed" ? reason : ""]);
+        statuses += 1;
+      }
+      for (const message of value.messages ?? []) {
+        if (!message.id || !message.from) continue;
+        const text = message.type === "text" ? message.text?.body ?? "" : `[${message.type || "message"}]`;
+        const result = await pool.query(
+          `INSERT INTO whatsapp_messages (direction, kind, phone, wamid, status, body)
+           VALUES ('in', $1, $2, $3, 'received', $4)
+           ON CONFLICT (wamid) WHERE wamid IS NOT NULL DO NOTHING`,
+          [message.type || "text", message.from, message.id, String(text).slice(0, 2000)],
+        );
+        inbound += result.rowCount ?? 0;
+      }
+    }
+  }
+  return { statuses, inbound };
+}
+
+export function registerPublicWhatsapp(app, { pool, wrap, env = process.env, log = console }) {
+  // Meta checks the callback URL once with a GET: echo the challenge when our verify token matches.
+  app.get("/api/public/whatsapp/webhook", (req, res) => {
+    const cfg = config(env);
+    if (cfg.verifyToken && req.query["hub.mode"] === "subscribe" && req.query["hub.verify_token"] === cfg.verifyToken) {
+      res.status(200).type("text/plain").send(String(req.query["hub.challenge"] ?? ""));
+      return;
+    }
+    res.sendStatus(403);
+  });
+
+  app.post("/api/public/whatsapp/webhook", wrap(async (req, res) => {
+    const cfg = config(env);
+    if (!validSignature(req.rawBody, req.get("x-hub-signature-256"), cfg.appSecret)) {
+      res.sendStatus(403);
+      return;
+    }
+    try {
+      await applyWebhook(pool, req.body, cfg);
+    } catch (error) {
+      // Always acknowledge a correctly signed call: Meta retries failures for days and would repeat the same error.
+      log.error("whatsapp webhook failed", error);
+    }
+    res.sendStatus(200);
+  }));
+}
+
+export function registerWhatsapp(app, { pool, wrap, bad, env = process.env, fetchImpl = fetch, outletAccess = assertOutlet }) {
+  async function deliver({ user, outletId, kind, to, template, params, preview }) {
+    const cfg = config(env);
+    if (!canSend(cfg)) throw bad("WhatsApp sending is not set up yet.", 503);
+    const phone = normalizePhone(to);
+    if (!phone) throw bad("Enter a valid mobile number.");
+    const today = await pool.query(
+      `SELECT count(*)::int AS n FROM whatsapp_messages WHERE outlet_id = $1 AND direction = 'out' AND created_at > now() - interval '1 day'`,
+      [outletId],
+    );
+    if (today.rows[0].n >= cfg.dailyLimit) throw bad("Today's WhatsApp limit for this outlet is reached.", 429);
+    const { rows } = await pool.query(
+      `INSERT INTO whatsapp_messages (direction, outlet_id, kind, phone, template, body, created_by)
+       VALUES ('out', $1, $2, $3, $4, $5, $6) RETURNING id`,
+      [outletId, kind, phone, template, preview.slice(0, 2000), user.id],
+    );
+    const id = rows[0].id;
+    let failure = "";
+    try {
+      const response = await fetchImpl(`https://graph.facebook.com/${cfg.apiVersion}/${cfg.phoneNumberId}/messages`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${cfg.accessToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify(templatePayload(phone, template, cfg.language, params)),
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data?.messages?.[0]?.id) {
+        await pool.query(`UPDATE whatsapp_messages SET wamid = $2, status = 'sent', updated_at = now() WHERE id = $1 AND status = 'queued'`, [id, data.messages[0].id]);
+        return { id, status: "sent", to: phone };
+      }
+      failure = String(data?.error?.message || `WhatsApp returned ${response.status}.`).slice(0, 500);
+    } catch (error) {
+      failure = error instanceof Error ? error.message.slice(0, 500) : "Could not reach WhatsApp.";
+    }
+    await pool.query(`UPDATE whatsapp_messages SET status = 'failed', error = $2, updated_at = now() WHERE id = $1`, [id, failure]);
+    throw bad(`WhatsApp could not send this message. ${failure}`, 502);
+  }
+
+  app.get("/api/whatsapp/status", wrap(async (_req, res) => {
+    res.set("Cache-Control", "no-store");
+    res.json({ enabled: canSend(config(env)) });
+  }));
+
+  app.get("/api/whatsapp/messages", wrap(async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    const outlet = await outletAccess(pool, req.user, req.query.outletId);
+    const { rows } = await pool.query(
+      `SELECT id, direction, kind, phone, template, status, error, body, created_at AS "createdAt"
+       FROM whatsapp_messages WHERE outlet_id = $1 ORDER BY created_at DESC LIMIT 100`,
+      [outlet.id],
+    );
+    res.json(rows);
+  }));
+
+  app.post("/api/whatsapp/credit-reminder", wrap(async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    const outlet = await outletAccess(pool, req.user, req.body?.outletId);
+    const b = req.body ?? {};
+    const name = String(b.name ?? "").trim();
+    if (!name) throw bad("Customer name is required.");
+    const outstanding = Number(b.outstanding);
+    const overdue = Number(b.overdue) || 0;
+    if (!Number.isFinite(outstanding) || outstanding <= 0) throw bad("There is no outstanding balance to remind about.");
+    const cfg = config(env);
+    const params = [name, outlet.name, inr(outstanding), inr(overdue)];
+    const preview = `Hello ${name}, reminder from ${outlet.name}: outstanding ₹${inr(outstanding)}, overdue ₹${inr(overdue)}.`;
+    res.json(await deliver({ user: req.user, outletId: outlet.id, kind: "credit_reminder", to: b.phone, template: cfg.reminderTemplate, params, preview }));
+  }));
+
+  app.post("/api/whatsapp/bill", wrap(async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    const outlet = await outletAccess(pool, req.user, req.body?.outletId);
+    const { rows } = await pool.query(
+      `SELECT bill_no, customer_name, mobile, total, public_token FROM billing WHERE id = $1 AND outlet_id = $2 AND cancelled_at IS NULL`,
+      [req.body?.billId, outlet.id],
+    );
+    if (!rows.length) throw bad("Bill not found.", 404);
+    const bill = rows[0];
+    const cfg = config(env);
+    const link = `${cfg.appUrl}/bill/${bill.public_token}`;
+    const name = bill.customer_name || "Customer";
+    const params = [name, outlet.name, bill.bill_no, inr(bill.total), link];
+    const preview = `Hello ${name}, your bill ${bill.bill_no} from ${outlet.name} for ₹${inr(bill.total)}: ${link}`;
+    res.json(await deliver({ user: req.user, outletId: outlet.id, kind: "bill", to: req.body?.phone || bill.mobile, template: cfg.billTemplate, params, preview }));
+  }));
+}
