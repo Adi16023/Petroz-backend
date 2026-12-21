@@ -17,3 +17,12 @@ CREATE TABLE IF NOT EXISTS whatsapp_messages (
 
 CREATE UNIQUE INDEX IF NOT EXISTS whatsapp_messages_wamid_uidx ON whatsapp_messages (wamid) WHERE wamid IS NOT NULL;
 CREATE INDEX IF NOT EXISTS whatsapp_messages_outlet_idx ON whatsapp_messages (outlet_id, created_at DESC);
+
+-- Which approved template each place in the app sends. No row means the built-in default (hello_world).
+CREATE TABLE IF NOT EXISTS whatsapp_template_settings (
+  purpose text PRIMARY KEY,
+  template text NOT NULL,
+  language text NOT NULL,
+  updated_by uuid REFERENCES users (id) ON DELETE SET NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);

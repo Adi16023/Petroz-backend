@@ -21,6 +21,17 @@ export function config(env = process.env) {
   };
 }
 
+/** The places in the app that send WhatsApp messages, and the values the app can fill in, in order. */
+export const PLACES = {
+  credit_reminder: { label: "Credit reminder", values: ["Customer name", "Outlet name", "Outstanding amount", "Overdue amount"] },
+  bill: { label: "Bill", values: ["Customer name", "Outlet name", "Bill number", "Bill total", "Bill link"] },
+};
+/** Used by every place until an admin chooses a template for it. Meta's sample template, which has no variables. */
+export const FALLBACK = { template: "hello_world", language: "en_US" };
+
+export const variableCount = (body) => new Set(String(body ?? "").match(/\{\{\d+\}\}/g) ?? []).size;
+export const fillBody = (body, params) => String(body ?? "").replace(/\{\{(\d+)\}\}/g, (m, n) => params[Number(n) - 1] ?? m);
+
 export const canSend = (cfg) => Boolean(cfg.accessToken && cfg.phoneNumberId);
 export const canManageTemplates = (cfg) => Boolean(cfg.accessToken && cfg.businessAccountId);
 
@@ -233,27 +244,47 @@ export function registerWhatsapp(app, { pool, wrap, bad, requireSuper, env = pro
     }
     return templateCache.list;
   }
-  async function assertTemplateReady(cfg, name) {
+  async function assertTemplateReady(cfg, name, language) {
     const list = await templatesNow(cfg);
-    if (!list) return;
+    if (!list) return null;
     const found = list.filter((t) => t.name === name);
-    if (!found.length) throw bad(`The WhatsApp template "${name}" has not been created yet. A super admin can create it under Admin > WhatsApp.`, 409);
-    const ready = found.find((t) => t.language === cfg.language && t.status === "APPROVED");
-    if (ready) return;
-    const sameLanguage = found.find((t) => t.language === cfg.language);
-    if (!sameLanguage) {
-      throw bad(`The template "${name}" exists in ${found.map((t) => t.language).join(", ")} but not in "${cfg.language}". Set WHATSAPP_TEMPLATE_LANGUAGE to match.`, 409);
-    }
-    const state = sameLanguage.status === "PENDING" ? "is still waiting for Meta's approval" : `is ${String(sameLanguage.status).toLowerCase()}${sameLanguage.rejectedReason ? ` (${sameLanguage.rejectedReason.toLowerCase().replace(/_/g, " ")})` : ""}`;
+    if (!found.length) throw bad(`The WhatsApp template "${name}" does not exist on the account. A super admin can choose another one under Admin > WhatsApp.`, 409);
+    const match = found.find((t) => t.language === language);
+    if (!match) throw bad(`The template "${name}" is not available in ${language} (only ${found.map((t) => t.language).join(", ")}). Choose it again under Admin > WhatsApp.`, 409);
+    if (match.status === "APPROVED") return match;
+    const state = match.status === "PENDING" ? "is still waiting for Meta's approval" : `is ${String(match.status).toLowerCase()}${match.rejectedReason ? ` (${match.rejectedReason.toLowerCase().replace(/_/g, " ")})` : ""}`;
     throw bad(`The template "${name}" ${state}.`, 409);
   }
 
-  async function deliver({ user, outletId, kind, to, template, params, preview }) {
+  /** The template a place sends: the admin's choice, or the built-in default. */
+  async function placeTemplate(purpose) {
+    try {
+      const { rows } = await pool.query(`SELECT template, language FROM whatsapp_template_settings WHERE purpose = $1`, [purpose]);
+      if (rows[0]) return { template: rows[0].template, language: rows[0].language };
+    } catch {
+      // Table not migrated yet: use the default.
+    }
+    return { ...FALLBACK };
+  }
+
+  /** Which template to send for a place, how many values it takes, and the text the customer will see. */
+  async function resolve(cfg, purpose, values, preview) {
+    const choice = await placeTemplate(purpose);
+    const match = await assertTemplateReady(cfg, choice.template, choice.language);
+    const wanted = match ? variableCount(match.body) : choice.template === FALLBACK.template ? 0 : values.length;
+    if (wanted > values.length) {
+      throw bad(`The template "${choice.template}" has ${wanted} variables but ${PLACES[purpose].label.toLowerCase()} messages can fill ${values.length}. Choose another template under Admin > WhatsApp.`, 409);
+    }
+    const params = values.slice(0, wanted);
+    return { ...choice, params, preview: match?.body ? fillBody(match.body, params) : preview };
+  }
+
+  async function deliver({ user, outletId, kind, to, values, preview }) {
     const cfg = config(env);
     if (!canSend(cfg)) throw bad("WhatsApp sending is not set up yet.", 503);
     const phone = normalizePhone(to);
     if (!phone) throw bad("Enter a valid mobile number.");
-    await assertTemplateReady(cfg, template);
+    const { template, language, params, preview: text } = await resolve(cfg, kind, values, preview);
     const today = await pool.query(
       `SELECT count(*)::int AS n FROM whatsapp_messages WHERE outlet_id = $1 AND direction = 'out' AND created_at > now() - interval '1 day'`,
       [outletId],
@@ -262,7 +293,7 @@ export function registerWhatsapp(app, { pool, wrap, bad, requireSuper, env = pro
     const { rows } = await pool.query(
       `INSERT INTO whatsapp_messages (direction, outlet_id, kind, phone, template, body, created_by)
        VALUES ('out', $1, $2, $3, $4, $5, $6) RETURNING id`,
-      [outletId, kind, phone, template, preview.slice(0, 2000), user.id],
+      [outletId, kind, phone, template, text.slice(0, 2000), user.id],
     );
     const id = rows[0].id;
     let failure = "";
@@ -270,7 +301,7 @@ export function registerWhatsapp(app, { pool, wrap, bad, requireSuper, env = pro
       const response = await fetchImpl(`https://graph.facebook.com/${cfg.apiVersion}/${cfg.phoneNumberId}/messages`, {
         method: "POST",
         headers: { Authorization: `Bearer ${cfg.accessToken}`, "Content-Type": "application/json" },
-        body: JSON.stringify(templatePayload(phone, template, cfg.language, params)),
+        body: JSON.stringify(templatePayload(phone, template, language, params)),
         signal: AbortSignal.timeout(15000),
       });
       const data = await response.json().catch(() => ({}));
@@ -312,9 +343,9 @@ export function registerWhatsapp(app, { pool, wrap, bad, requireSuper, env = pro
     const overdue = Number(b.overdue) || 0;
     if (!Number.isFinite(outstanding) || outstanding <= 0) throw bad("There is no outstanding balance to remind about.");
     const cfg = config(env);
-    const params = [name, outlet.name, inr(outstanding), inr(overdue)];
+    const values = [name, outlet.name, inr(outstanding), inr(overdue)];
     const preview = `Hello ${name}, reminder from ${outlet.name}: outstanding ₹${inr(outstanding)}, overdue ₹${inr(overdue)}.`;
-    res.json(await deliver({ user: req.user, outletId: outlet.id, kind: "credit_reminder", to: b.phone, template: cfg.reminderTemplate, params, preview }));
+    res.json(await deliver({ user: req.user, outletId: outlet.id, kind: "credit_reminder", to: b.phone, values, preview }));
   }));
 
   app.post("/api/whatsapp/bill", wrap(async (req, res) => {
@@ -329,9 +360,9 @@ export function registerWhatsapp(app, { pool, wrap, bad, requireSuper, env = pro
     const cfg = config(env);
     const link = `${cfg.appUrl}/bill/${bill.public_token}`;
     const name = bill.customer_name || "Customer";
-    const params = [name, outlet.name, bill.bill_no, inr(bill.total), link];
+    const values = [name, outlet.name, bill.bill_no, inr(bill.total), link];
     const preview = `Hello ${name}, your bill ${bill.bill_no} from ${outlet.name} for ₹${inr(bill.total)}: ${link}`;
-    res.json(await deliver({ user: req.user, outletId: outlet.id, kind: "bill", to: req.body?.phone || bill.mobile, template: cfg.billTemplate, params, preview }));
+    res.json(await deliver({ user: req.user, outletId: outlet.id, kind: "bill", to: req.body?.phone || bill.mobile, values, preview }));
   }));
 
   app.get("/api/admin/whatsapp/templates", wrap(async (req, res) => {
@@ -351,7 +382,11 @@ export function registerWhatsapp(app, { pool, wrap, bad, requireSuper, env = pro
       const current = mine.find((t) => t.language === cfg.language);
       return { key: def.key, name: def.name, language: cfg.language, text: def.text, example: def.example, status: current ? current.status : mine.length ? "WRONG_LANGUAGE" : "MISSING", foundLanguages: mine.map((t) => t.language) };
     });
-    res.json({ language: cfg.language, wanted, templates });
+    const places = [];
+    for (const [purpose, info] of Object.entries(PLACES)) {
+      places.push({ purpose, label: info.label, values: info.values, ...(await placeTemplate(purpose)) });
+    }
+    res.json({ language: cfg.language, wanted, templates, places });
   }));
 
   app.post("/api/admin/whatsapp/templates", wrap(async (req, res) => {
@@ -366,6 +401,31 @@ export function registerWhatsapp(app, { pool, wrap, bad, requireSuper, env = pro
     }
     templateCache = { at: 0, list: null };
     res.status(201).json({ id: created.data?.id ?? "", status: created.data?.status ?? "PENDING", category: created.data?.category ?? input.category });
+  }));
+
+  app.put("/api/admin/whatsapp/places", wrap(async (req, res) => {
+    requireSuper(req.user);
+    res.set("Cache-Control", "no-store");
+    const cfg = config(env);
+    const purpose = String(req.body?.purpose ?? "");
+    if (!PLACES[purpose]) throw bad("Unknown place.");
+    const template = String(req.body?.template ?? "");
+    const language = String(req.body?.language ?? "");
+    const list = (await templatesNow(cfg, true)) ?? [];
+    const match = list.find((t) => t.name === template && t.language === language);
+    if (!match) throw bad("That template was not found on the WhatsApp account.");
+    if (match.status !== "APPROVED") throw bad("Only approved templates can be used. Wait for Meta to approve it first.");
+    const needed = variableCount(match.body);
+    if (needed > PLACES[purpose].values.length) {
+      throw bad(`That template has ${needed} variables, but ${PLACES[purpose].label.toLowerCase()} messages can fill only ${PLACES[purpose].values.length}.`);
+    }
+    await pool.query(
+      `INSERT INTO whatsapp_template_settings (purpose, template, language, updated_by, updated_at)
+       VALUES ($1, $2, $3, $4, now())
+       ON CONFLICT (purpose) DO UPDATE SET template = EXCLUDED.template, language = EXCLUDED.language, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+      [purpose, template, language, req.user.id],
+    );
+    res.json({ purpose, template, language });
   }));
 
   app.post("/api/admin/whatsapp/templates/setup", wrap(async (req, res) => {
@@ -393,4 +453,33 @@ export function registerWhatsapp(app, { pool, wrap, bad, requireSuper, env = pro
     templateCache = { at: 0, list: null };
     res.json({ results });
   }));
+
+  /** Bell alerts for the super admin: a place whose template is missing or not approved, or a template Meta turned off. */
+  async function notes() {
+    const cfg = config(env);
+    if (!canManageTemplates(cfg)) return [];
+    const list = await templatesNow(cfg);
+    if (!list) return [];
+    const out = [];
+    const used = new Set();
+    for (const [purpose, info] of Object.entries(PLACES)) {
+      const choice = await placeTemplate(purpose);
+      used.add(`${choice.template}:${choice.language}`);
+      const found = list.find((t) => t.name === choice.template && t.language === choice.language);
+      const id = `wa-place-${purpose}`;
+      const href = "/admin/whatsapp";
+      if (!found) out.push({ id, tone: "bad", text: `${info.label} messages use the WhatsApp template "${choice.template}", which is not on the account. Choose another.`, href });
+      else if (found.status === "PENDING") out.push({ id, tone: "warn", text: `WhatsApp template "${found.name}" for ${info.label.toLowerCase()} messages is waiting for Meta's approval.`, href });
+      else if (found.status !== "APPROVED") out.push({ id, tone: "bad", text: `WhatsApp template "${found.name}" for ${info.label.toLowerCase()} messages is ${found.status.toLowerCase()}. Choose another.`, href });
+      else if (variableCount(found.body) > info.values.length) out.push({ id, tone: "bad", text: `WhatsApp template "${found.name}" has more variables than ${info.label.toLowerCase()} messages can fill. Choose another.`, href });
+    }
+    for (const t of list) {
+      if (["REJECTED", "PAUSED", "DISABLED"].includes(t.status) && !used.has(`${t.name}:${t.language}`)) {
+        out.push({ id: `wa-template-${t.name}-${t.language}`, tone: "warn", text: `Meta ${t.status.toLowerCase()} the WhatsApp template "${t.name}" (${t.language}).`, href: "/admin/whatsapp" });
+      }
+    }
+    return out;
+  }
+
+  return { notes };
 }

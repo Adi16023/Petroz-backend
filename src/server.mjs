@@ -1139,11 +1139,14 @@ app.post("/api/admin/users", wrap(async (req, res) => {
   }
 }));
 
+// Set once the WhatsApp routes are registered: template problems for the super admin's bell.
+let whatsappNotes = async () => [];
+
 app.get("/api/notifications", wrap(async (req, res) => {
-  // Dealer desk alerts are for outlet owners/managers — not the platform super admin.
+  // Dealer desk alerts are for outlet owners/managers. The platform super admin only gets WhatsApp template alerts.
   if (req.user.role === "super_admin") {
     res.set("Cache-Control", "no-store");
-    return res.json([]);
+    return res.json(await whatsappNotes().catch(() => []));
   }
   const outlet = await assertOutlet(pool, req.user, req.query.outletId);
   const dealer = await pool.query(`SELECT variance_alert FROM settings WHERE id = $1`, [outlet.settings_id]);
@@ -2250,7 +2253,7 @@ registerWrites(app, { pool, wrap, bad, assertOutlet });
 registerBlog(app, { pool, wrap, bad, requireSuper });
 registerVideoTutorials(app, { pool, wrap, bad, requireSuper });
 registerSeo(app, { pool, wrap, bad, requireSuper });
-registerWhatsapp(app, { pool, wrap, bad, requireSuper });
+({ notes: whatsappNotes } = registerWhatsapp(app, { pool, wrap, bad, requireSuper }));
 
 function ticketDto(row) {
   return {

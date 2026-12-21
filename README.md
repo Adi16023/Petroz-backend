@@ -147,3 +147,7 @@ One Petrozz business number sends credit reminders and bills for every dealer. E
 - Create these two **Utility** templates in WhatsApp Manager (language English), with exactly these names and variable order:
   - `petrozz_credit_reminder`: `Hello {{1}}, this is a reminder from {{2}}. Your outstanding balance is ₹{{3}}, of which ₹{{4}} is overdue. Please settle at the earliest. Thank you.`
   - `petrozz_bill`: `Hello {{1}}, thank you for visiting {{2}}. Your bill {{3}} for ₹{{4}} is ready to view: {{5}} Thank you.` (Meta rejects a message that ends with a variable, hence the closing words.)
+
+### Which template each place sends
+
+Every place that sends WhatsApp (credit reminder, bill) uses Meta's `hello_world` (en_US) until a super admin picks an approved template for it under Admin > WhatsApp > Where templates are used. The template's own variable count decides how many values the app fills, in this order: credit reminder = customer name, outlet name, outstanding, overdue; bill = customer name, outlet name, bill number, total, bill link. `PUT /api/admin/whatsapp/places` saves the choice (table `whatsapp_template_settings`, created by `npm run db:migrate`). The super admin's bell lists template problems (missing, waiting, rejected, paused).

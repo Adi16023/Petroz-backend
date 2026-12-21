@@ -42,6 +42,7 @@ test("webhook verifies, tracks delivery receipts in order, logs replies; sending
       INSERT INTO billing (outlet_id, bill_no, customer_name, mobile, total, public_token) VALUES ('${outletId}', 'OUT-1', 'Ravi', '9876543210', 1250.5, '${"a".repeat(64)}');
     `);
     await db.exec(readFileSync(new URL("../db/whatsapp.sql", import.meta.url), "utf8"));
+    await db.exec(`INSERT INTO whatsapp_template_settings (purpose, template, language) VALUES ('credit_reminder', 'petrozz_credit_reminder', 'en'), ('bill', 'petrozz_bill', 'en')`);
     const pool = { query: (sql, params) => db.query(sql, params) };
     const bad = (message, status = 400) => Object.assign(new Error(message), { status });
     const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
@@ -183,50 +184,80 @@ test("templates: sending is checked against Meta's list, and a super admin can l
         return { ok: true, status: 200, json: async () => ({ data: templates }) };
       }
       if (url.includes("/message_templates")) return { ok: true, status: 200, json: async () => ({ id: "t1", status: "PENDING" }) };
-      return { ok: true, status: 200, json: async () => ({ messages: [{ id: "wamid.T" }] }) };
+      return { ok: true, status: 200, json: async () => ({ messages: [{ id: `wamid.T${calls.length}${Math.random()}` }] }) };
     };
     const outletAccess = async (db2, _u, id) => (await db2.query(`SELECT id, name FROM outlets WHERE id = $1`, [id])).rows[0];
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => { req.user = { id: userId, role }; next(); });
-    registerWhatsapp(app, { pool, wrap, bad, requireSuper, env, fetchImpl, outletAccess });
+    const wa = registerWhatsapp(app, { pool, wrap, bad, requireSuper, env, fetchImpl, outletAccess });
     app.use((error, _req, res, _next) => res.status(error.status || 500).json({ error: error.message }));
     server = app.listen(0);
     const base = `http://127.0.0.1:${server.address().port}`;
     const remind = () => fetch(`${base}/api/whatsapp/credit-reminder`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ outletId, name: "Ravi", phone: "9876543210", outstanding: 100 }) });
     const t = (name, language, status, extra = {}) => ({ id: name, name, language, status, category: "UTILITY", components: [{ type: "BODY", text: "x" }], ...extra });
 
-    // Not created at all: a clear message, and nothing is sent to Meta's messages endpoint
+    // Nothing on the account yet: the default place template (hello_world) is missing
     let r = await remind();
     assert.equal(r.status, 409);
-    assert.match((await r.json()).error, /has not been created yet/);
+    assert.match((await r.json()).error, /"hello_world" does not exist/);
     assert.equal(calls.some((c) => c.url.endsWith("/555/messages")), false);
 
-    // Created in another language
-    templates = [t("petrozz_credit_reminder", "en_US", "APPROVED")];
-    r = await fetch(`${base}/api/admin/whatsapp/templates`);
-    assert.equal(r.status, 403);
+    // hello_world approved: every place sends it, with no variables
+    templates = [t("hello_world", "en_US", "APPROVED", { components: [{ type: "BODY", text: "Hello World" }] }), t("petrozz_credit_reminder", "en_US", "PENDING", { components: [{ type: "BODY", text: "Hi {{1}} from {{2}}: {{3}} due, {{4}} overdue. Thanks." }] })];
     role = "super_admin";
-    const listing = await (await fetch(`${base}/api/admin/whatsapp/templates`)).json();
-    assert.equal(listing.wanted.find((w) => w.key === "credit_reminder").status, "WRONG_LANGUAGE");
-    assert.equal(listing.wanted.find((w) => w.key === "bill").status, "MISSING");
+    let listing = await (await fetch(`${base}/api/admin/whatsapp/templates`)).json();
+    assert.deepEqual(listing.places.map((x) => [x.purpose, x.template, x.language]), [["credit_reminder", "hello_world", "en_US"], ["bill", "hello_world", "en_US"]]);
     role = "owner";
-    r = await remind();
-    assert.match((await r.json()).error, /en_US but not in "en"/);
+    assert.equal((await fetch(`${base}/api/admin/whatsapp/templates`)).status, 403);
+    calls.length = 0;
+    assert.equal((await remind()).status, 200);
+    let tpl = calls.find((c) => c.url.endsWith("/555/messages")).body.template;
+    assert.equal(tpl.name, "hello_world");
+    assert.equal(tpl.language.code, "en_US");
+    assert.equal(tpl.components[0].parameters.length, 0);
 
-    // Pending, then approved
-    templates = [t("petrozz_credit_reminder", "en", "PENDING")];
+    // Choosing a place's template: only approved ones, and they must fit
+    const choose = (purpose, template, language) => fetch(`${base}/api/admin/whatsapp/places`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ purpose, template, language }) });
+    assert.equal((await choose("credit_reminder", "petrozz_credit_reminder", "en_US")).status, 403);
+    role = "super_admin";
+    r = await choose("credit_reminder", "petrozz_credit_reminder", "en_US");
+    assert.equal(r.status, 400);
+    assert.match((await r.json()).error, /Only approved/);
+    templates = [templates[0], t("petrozz_credit_reminder", "en_US", "APPROVED", { components: [{ type: "BODY", text: "Hi {{1}} from {{2}}: {{3}} due, {{4}} overdue. Thanks." }] }), t("too_many", "en_US", "APPROVED", { components: [{ type: "BODY", text: "a {{1}} {{2}} {{3}} {{4}} {{5}} {{6}} b" }] })];
+    assert.equal((await choose("credit_reminder", "too_many", "en_US")).status, 400);
+    assert.equal((await choose("credit_reminder", "petrozz_credit_reminder", "en_US")).status, 200);
+    role = "owner";
+    calls.length = 0;
+    r = await remind();
+    assert.equal(r.status, 200, JSON.stringify(await r.clone().json()));
+    tpl = calls.find((c) => c.url.endsWith("/555/messages")).body.template;
+    assert.equal(tpl.name, "petrozz_credit_reminder");
+    assert.deepEqual(tpl.components[0].parameters.map((p) => p.text), ["Ravi", "Test Station", "100", "0"]);
+
+    // The bell: a pending or missing template for a place is reported to the super admin
+    templates = [templates[0], t("petrozz_credit_reminder", "en_US", "PENDING")];
     role = "super_admin";
     await fetch(`${base}/api/admin/whatsapp/templates`);
+    let alerts = await wa.notes();
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0].tone, "warn");
+    assert.match(alerts[0].text, /petrozz_credit_reminder.*waiting for Meta/);
+    templates = [templates[0], t("petrozz_credit_reminder", "en_US", "REJECTED", { rejected_reason: "INVALID_FORMAT" })];
+    await fetch(`${base}/api/admin/whatsapp/templates`);
+    alerts = await wa.notes();
+    assert.equal(alerts[0].tone, "bad");
     role = "owner";
     r = await remind();
     assert.equal(r.status, 409);
-    assert.match((await r.json()).error, /waiting for Meta's approval/);
+    assert.match((await r.json()).error, /rejected/);
+
+    // Wrong language for the chosen template
     templates = [t("petrozz_credit_reminder", "en", "APPROVED")];
     role = "super_admin";
     await fetch(`${base}/api/admin/whatsapp/templates`);
     role = "owner";
-    assert.equal((await remind()).status, 200);
+    assert.match((await (await remind()).json()).error, /not available in en_US/);
 
     // Setup creates only what is missing
     role = "super_admin";
