@@ -28,7 +28,9 @@ DO $$ BEGIN
     'bank',
     'provider',
     'super_admin',
-    'attendance'
+    'admin',
+    'hr',
+    'employee'
   );
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;

@@ -9,7 +9,9 @@ const LOGIN_ROLES = [
   "credit_customer",
   "auditor",
   "accounts_auditor",
-  "attendance",
+  "admin",
+  "hr",
+  "employee",
 ];
 
 export function signToken(user) {
@@ -59,7 +61,8 @@ export async function login(pool, phone, password) {
        WHEN 'super_admin' THEN 0
        WHEN 'owner' THEN 1
        WHEN 'manager' THEN 2
-       WHEN 'attendance' THEN 3
+       WHEN 'admin' THEN 3
+       WHEN 'hr' THEN 3
        WHEN 'staff' THEN 4
        ELSE 5
      END`,
@@ -80,7 +83,7 @@ export async function outletIdsFor(pool, user) {
     const { rows } = await pool.query(`SELECT id FROM outlets ORDER BY name`);
     return rows.map((row) => row.id);
   }
-  if (user.role === "attendance") {
+  if (user.role === "admin" || user.role === "hr") {
     if (!user.settings_id) return [];
     const { rows } = await pool.query(
       `SELECT id FROM outlets WHERE settings_id = $1 ORDER BY name`,

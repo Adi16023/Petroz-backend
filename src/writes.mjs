@@ -279,7 +279,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     let status = req.body?.status && STATUSES.includes(req.body.status) ? req.body.status : "open";
     const isAdvance = kind === "payment" && req.body?.category === "advance";
     if (kind === "expense" || isAdvance) {
-      if (["owner", "manager", "super_admin", "attendance"].includes(req.user.role)) status = "approved";
+      if (["owner", "manager", "super_admin", "admin", "hr"].includes(req.user.role)) status = "approved";
       else if (req.user.role === "staff") status = "pending";
     }
     const amount = money(req.body?.amount);
@@ -903,7 +903,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     const name = String(req.body?.name ?? "").trim();
     if (!name) throw bad("Name is required.");
     const role = req.body?.role ?? "credit_customer";
-    const roles = ["manager", "staff", "credit_customer", "supplier", "bank", "provider"];
+    const roles = ["manager", "staff", "hr", "employee", "credit_customer", "supplier", "bank", "provider"];
     if (!roles.includes(role)) throw bad("Unknown role.");
     const phone = blank(req.body?.phone);
     const digits = (phone ?? "").replace(/\D/g, "");
@@ -911,9 +911,10 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     let staffType = null;
     let passwordHash = null;
     let designation = blank(req.body?.designation);
-    if (role === "staff" || role === "manager") {
+    if (role === "staff" || role === "manager" || role === "hr" || role === "employee") {
       // Attendance tenants manage their own workforce; pump desks stay owner/super_admin only.
-      if (!["owner", "super_admin", "attendance"].includes(req.user.role)) throw bad("You cannot add staff.", 403);
+      if (!["owner", "super_admin", "admin", "hr"].includes(req.user.role)) throw bad("You cannot add staff.", 403);
+      if (role === "hr" && !["owner", "super_admin", "admin"].includes(req.user.role)) throw bad("Only an admin can add HR.", 403);
       if (!digits) throw bad("Mobile is required.");
       const password = String(req.body?.password ?? "");
       if (password.length < 4) throw bad("Password must be at least 4 characters.");
@@ -923,7 +924,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
       }
       passwordHash = await bcrypt.hash(password, 10);
       if (!designation) {
-        designation = role === "manager" ? "Manager" : STAFF_LABEL[staffType];
+        designation = role === "manager" ? "Manager" : role === "hr" ? "HR" : role === "employee" ? "Employee" : STAFF_LABEL[staffType];
       }
     }
     if (digits) {
@@ -933,7 +934,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
            AND regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') = $1
            AND active = true
            AND role = ANY($3::user_role[])`,
-        [digits, outlet.settings_id, ["super_admin", "owner", "manager", "staff", "credit_customer", "auditor", "accounts_auditor", "attendance"]],
+        [digits, outlet.settings_id, ["super_admin", "owner", "manager", "staff", "credit_customer", "auditor", "accounts_auditor", "admin", "hr", "employee"]],
       );
       if (taken.rows.length) throw bad("That mobile is already in use.");
     }
@@ -971,7 +972,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
       await pool.query(`UPDATE users SET profile = $2::jsonb WHERE id = $1`, [id, JSON.stringify(req.body.profile)]);
     }
     await log(req.user, outlet.id, "created", name, "users", id);
-    res.status(201).json({ id, canSignIn: role === "staff" || role === "manager" });
+    res.status(201).json({ id, canSignIn: role === "staff" || role === "manager" || role === "hr" || role === "employee" });
   }));
 
   app.patch("/api/parties/:id", wrap(async (req, res) => {
@@ -1010,7 +1011,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
              AND active = true
              AND id <> $2
              AND role = ANY($3::user_role[])`,
-          [digits, row.id, ["super_admin", "owner", "manager", "staff", "credit_customer", "auditor", "accounts_auditor", "attendance"]],
+          [digits, row.id, ["super_admin", "owner", "manager", "staff", "credit_customer", "auditor", "accounts_auditor", "admin", "hr", "employee"]],
         );
         if (taken.rows.length) throw bad("That mobile is already in use.");
       }
@@ -1106,7 +1107,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     }
 
     if (req.body?.profile && typeof req.body.profile === "object" && !Array.isArray(req.body.profile)) {
-      if (!["owner", "super_admin", "manager", "attendance"].includes(req.user.role)) throw bad("You cannot edit this profile.", 403);
+      if (!["owner", "super_admin", "manager", "admin", "hr"].includes(req.user.role)) throw bad("You cannot edit this profile.", 403);
       await pool.query(
         `UPDATE users SET profile = COALESCE(profile, '{}'::jsonb) || $2::jsonb WHERE id = $1`,
         [row.id, JSON.stringify(req.body.profile)],
@@ -1569,7 +1570,9 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
 
   app.post("/api/attendance", wrap(async (req, res) => {
     const outlet = await assertOutlet(pool, req.user, req.body?.outletId);
-    const party = req.body?.partyId || req.user.id;
+    const employee = req.user.role === "employee";
+    if (employee && req.body?.manual) throw bad("You cannot add manual punches.", 403);
+    const party = employee ? req.user.id : (req.body?.partyId || req.user.id);
     const checkIn = punchAt(req.body?.at);
     const manual = Boolean(req.body?.manual);
     const fence = fenceOf(outlet);
@@ -1607,6 +1610,10 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     const row = found.rows[0];
     if (!row) throw bad("Attendance not found.", 404);
     await assertOutlet(pool, req.user, row.outlet_id);
+    if (req.user.role === "employee") {
+      if (row.user_id !== req.user.id) throw bad("You can only change your own attendance.", 403);
+      if (!req.body?.checkOut || req.body?.edit || req.body?.checkIn) throw bad("You can only check yourself out.", 403);
+    }
     if (req.body?.edit) {
       const checkIn = punchAt(req.body?.checkIn);
       const checkOut = req.body?.checkOut ? punchAt(req.body.checkOut) : null;
@@ -1696,7 +1703,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     if (!["staff", "manager"].includes(person.role)) throw bad("Pick an employee.");
     if (person.outlet_id && person.outlet_id !== outlet.id) throw bad("That employee is on another outlet.");
     if (person.active === false) throw bad("That employee is inactive.");
-    const dealer = ["owner", "manager", "super_admin", "attendance"].includes(req.user.role);
+    const dealer = ["owner", "manager", "super_admin", "admin", "hr"].includes(req.user.role);
     if (!dealer && req.user.id !== person.id) throw bad("You can raise a query for yourself.");
     const inserted = await pool.query(
       `INSERT INTO queries (outlet_id, user_id, category, detail, status, created_by)
@@ -1709,7 +1716,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
   }));
 
   app.patch("/api/queries/:id", wrap(async (req, res) => {
-    if (!["owner", "manager", "super_admin", "attendance"].includes(req.user.role)) throw bad("Queries are closed by the bunk desk.", 403);
+    if (!["owner", "manager", "super_admin", "admin", "hr"].includes(req.user.role)) throw bad("Queries are closed by the bunk desk.", 403);
     const status = req.body?.status;
     if (status !== "addressed" && status !== "clarified") throw bad("Mark the query addressed or clarified.");
     const reply = String(req.body?.reply ?? "").trim();
@@ -1733,6 +1740,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     const row = found.rows[0];
     if (!row) throw bad("Attendance not found.", 404);
     await assertOutlet(pool, req.user, row.outlet_id);
+    if (req.user.role === "employee") throw bad("You cannot delete attendance.", 403);
     await pool.query(`DELETE FROM attendance WHERE id = $1`, [row.id]);
     await log(req.user, row.outlet_id, "deleted", "Deleted attendance", "attendance", row.id);
     res.json({ id: row.id });
@@ -2444,13 +2452,13 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     const hasBusinessName = req.body != null && Object.prototype.hasOwnProperty.call(req.body, "businessName");
     const hasOfficeAddress = req.body != null && Object.prototype.hasOwnProperty.call(req.body, "officeAddress");
     if (hasBusinessType || hasBusinessName || hasOfficeAddress) {
-      if (!["owner", "super_admin", "attendance"].includes(req.user.role)) throw bad("You cannot save business profile.", 403);
+      if (!["owner", "super_admin", "admin"].includes(req.user.role)) throw bad("You cannot save business profile.", 403);
       let settingsId = req.user.settings_id;
       if (!settingsId && req.body.outletId) {
         const outlet = await assertOutlet(pool, req.user, req.body.outletId);
         settingsId = outlet.settings_id;
       }
-      if (!settingsId && req.user.role === "attendance") {
+      if (!settingsId && req.user.role === "admin") {
         const created = await pool.query(
           `INSERT INTO settings (auto_approve_below, variance_alert, tenant_kind)
            VALUES (500, 200, 'attendance_business')
@@ -2479,7 +2487,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
            office_address = $4,
            tenant_kind = COALESCE(NULLIF(tenant_kind, ''), CASE WHEN $5 THEN 'attendance_business' ELSE tenant_kind END)
          WHERE id = $1`,
-        [settingsId, businessType, businessName, officeAddress, req.user.role === "attendance"],
+        [settingsId, businessType, businessName, officeAddress, req.user.role === "admin"],
       );
       const home = await pool.query(
         `SELECT id FROM outlets WHERE settings_id = $1 ORDER BY created_at ASC LIMIT 1`,
@@ -2490,7 +2498,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
           `UPDATE outlets SET name = $2, address = $3, business_type = $4 WHERE id = $1`,
           [home.rows[0].id, businessName, officeAddress, businessType],
         );
-      } else if (req.user.role === "attendance") {
+      } else if (req.user.role === "admin") {
         const codeBase = businessName.replace(/[^a-z0-9]/gi, "").toUpperCase().slice(0, 8) || "BIZ";
         await pool.query(
           `INSERT INTO outlets (settings_id, name, code, address, business_type)
@@ -2500,13 +2508,13 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
       }
     }
     if (req.body?.attendance && typeof req.body.attendance === "object" && !Array.isArray(req.body.attendance)) {
-      if (!["owner", "super_admin", "manager", "attendance"].includes(req.user.role)) throw bad("You cannot save attendance settings.", 403);
+      if (!["owner", "super_admin", "manager", "admin", "hr"].includes(req.user.role)) throw bad("You cannot save attendance settings.", 403);
       let settingsId = req.user.settings_id;
       if (!settingsId && req.body.outletId) {
         const outlet = await assertOutlet(pool, req.user, req.body.outletId);
         settingsId = outlet.settings_id;
       }
-      if (!settingsId && req.user.role === "attendance") {
+      if (!settingsId && req.user.role === "admin") {
         const created = await pool.query(
           `INSERT INTO settings (auto_approve_below, variance_alert, tenant_kind)
            VALUES (500, 200, 'attendance_business')

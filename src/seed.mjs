@@ -57,7 +57,7 @@ export async function ensureSuperAdmin(pool) {
 }
 
 export async function ensureAttendanceUser(pool) {
-  const existing = await pool.query(`SELECT id FROM users WHERE role = 'attendance' LIMIT 1`);
+  const existing = await pool.query(`SELECT id FROM users WHERE role = 'admin' LIMIT 1`);
   if (existing.rows.length) return { seeded: false };
 
   const phone = process.env.SEED_ATTENDANCE_PHONE || "9800011420";
@@ -86,7 +86,7 @@ export async function ensureAttendanceUser(pool) {
     await client.query(
       `INSERT INTO users (
          settings_id, outlet_id, role, name, phone, email, password_hash, designation, active
-       ) VALUES ($1, NULL, 'attendance', $2, $3, $4, $5, 'Attendance', true)`,
+       ) VALUES ($1, NULL, 'admin', $2, $3, $4, $5, 'Admin', true)`,
       [settingsId, name, phone, "attendance@petroz.in", passwordHash],
     );
     await client.query("COMMIT");

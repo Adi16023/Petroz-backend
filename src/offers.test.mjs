@@ -98,7 +98,7 @@ test("offers migration and routes persist CRUD, preserve counters and enforce ac
       assert.equal((await fetch(`${url}/${id}`, { ...write("PATCH", offer), headers: { "Content-Type": "application/json", "x-role": role } })).status, 403);
       assert.equal((await fetch(`${url}/${id}?outletId=${outlet}`, { method: "DELETE", headers: { "x-role": role } })).status, 403);
     }
-    for (const role of ["credit_customer", "attendance"]) {
+    for (const role of ["credit_customer", "admin", "hr", "employee"]) {
       assert.equal((await fetch(`${url}?outletId=${outlet}`, { headers: { "x-role": role } })).status, 403);
     }
     assert.equal((await fetch(`${url}/${id}`, write("PATCH", { ...offer, outletId: otherOutlet }))).status, 404);

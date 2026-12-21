@@ -7,7 +7,7 @@ test("all login roles expire after exactly 12 hours, including legacy seven-day 
   const previous = process.env.JWT_SECRET;
   process.env.JWT_SECRET = "test-only-session-signing-secret";
   try {
-    for (const role of ["super_admin", "owner", "manager", "staff", "credit_customer", "auditor", "accounts_auditor", "attendance"]) {
+    for (const role of ["super_admin", "owner", "manager", "staff", "credit_customer", "auditor", "accounts_auditor", "admin", "hr", "employee"]) {
       const token = signToken({ id: "user", settings_id: "dealer", role });
       const payload = jwt.decode(token);
       assert.equal(payload.exp - payload.iat, 43200);

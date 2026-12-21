@@ -39,17 +39,27 @@ async function addSuperAdminRole(client) {
   await client.query(`ALTER TYPE user_role ADD VALUE 'super_admin'`);
 }
 
-async function addAttendanceRole(client) {
+/**
+ * Tenant roles for the Amigozz workspace: admin (formerly "attendance"), hr and employee.
+ * Renaming a label keeps every existing user row; the old "attendance" users become admins.
+ */
+async function ensureTenantRoles(client) {
   const type = await client.query(`SELECT 1 FROM pg_type WHERE typname = 'user_role'`);
   if (!type.rows.length) return;
-  const has = await client.query(
-    `SELECT 1
+  const labels = (await client.query(
+    `SELECT e.enumlabel
      FROM pg_enum e
      JOIN pg_type t ON t.oid = e.enumtypid
-     WHERE t.typname = 'user_role' AND e.enumlabel = 'attendance'`,
-  );
-  if (has.rows.length) return;
-  await client.query(`ALTER TYPE user_role ADD VALUE 'attendance'`);
+     WHERE t.typname = 'user_role'`,
+  )).rows.map((row) => row.enumlabel);
+  if (labels.includes("attendance") && !labels.includes("admin")) {
+    await client.query(`ALTER TYPE user_role RENAME VALUE 'attendance' TO 'admin'`);
+  } else if (!labels.includes("admin")) {
+    await client.query(`ALTER TYPE user_role ADD VALUE 'admin'`);
+  }
+  for (const label of ["hr", "employee"]) {
+    if (!labels.includes(label)) await client.query(`ALTER TYPE user_role ADD VALUE '${label}'`);
+  }
 }
 
 export async function migrate() {
@@ -61,7 +71,7 @@ export async function migrate() {
   const client = await pool.connect();
   try {
     await addSuperAdminRole(client);
-    await addAttendanceRole(client);
+    await ensureTenantRoles(client);
   } catch (error) {
     client.release();
     await pool.end();

@@ -50,6 +50,8 @@ const PARTY_ROLES = [
   "supplier",
   "bank",
   "provider",
+  "hr",
+  "employee",
 ];
 
 function num(value) {
@@ -854,7 +856,7 @@ app.post("/api/dealers", wrap(async (req, res) => {
   }
 }));
 
-const DIRECTORY_ROLES = ["owner", "manager", "staff", "credit_customer", "auditor", "accounts_auditor", "supplier", "bank", "provider", "attendance"];
+const DIRECTORY_ROLES = ["owner", "manager", "staff", "credit_customer", "auditor", "accounts_auditor", "supplier", "bank", "provider", "admin"];
 
 app.post("/api/admin/outlets", wrap(async (req, res) => {
   requireSuper(req.user);
@@ -993,7 +995,7 @@ app.get("/api/admin/users", wrap(async (req, res) => {
             '{}'::uuid[] AS outlet_ids
      FROM users u
      LEFT JOIN settings s ON s.id = u.settings_id
-     WHERE u.role = 'attendance'
+     WHERE u.role = 'admin'
      ORDER BY u.name`,
   );
   res.json(rows.map((row) => partyDto(row)));
@@ -1017,7 +1019,7 @@ app.post("/api/admin/users", wrap(async (req, res) => {
   if (role === "owner") designation = "Dealer";
   else if (role === "credit_customer") designation = "Credit customer";
   else if (role === "accounts_auditor") designation = "Accounts auditor";
-  else if (role === "attendance") designation = "Attendance";
+  else if (role === "admin") designation = "Admin";
   else designation = role.slice(0, 1).toUpperCase() + role.slice(1);
   const taken = await pool.query(
     `SELECT id FROM users
@@ -1028,7 +1030,7 @@ app.post("/api/admin/users", wrap(async (req, res) => {
   );
   if (taken.rows.length) throw bad("That mobile is already in use.");
   const hash = await bcrypt.hash(password, 10);
-  if (role === "attendance") {
+  if (role === "admin") {
     const business = businessFieldsFromBody(req.body);
     requireBusinessProfile(business);
     const client = await pool.connect();
@@ -1053,7 +1055,7 @@ app.post("/api/admin/users", wrap(async (req, res) => {
       const user = await client.query(
         `INSERT INTO users (
            settings_id, outlet_id, role, staff_type, name, phone, email, password_hash, designation, active
-         ) VALUES ($1, NULL, 'attendance', NULL, $2, $3, $4, $5, $6, true)
+         ) VALUES ($1, NULL, 'admin', NULL, $2, $3, $4, $5, $6, true)
          RETURNING id`,
         [settingsId, name, phone, email || null, hash, designation],
       );
@@ -1945,8 +1947,9 @@ app.get("/api/parties", wrap(async (req, res) => {
      WHERE u.settings_id = $2
        AND (u.outlet_id IS NULL OR u.outlet_id = $1)
        AND ($3::user_role IS NULL OR u.role = $3::user_role)
+       AND ($4::uuid IS NULL OR u.id = $4::uuid)
      ORDER BY u.name`,
-    [outlet.id, outlet.settings_id, role],
+    [outlet.id, outlet.settings_id, role, req.user.role === "employee" ? req.user.id : null],
   );
   const extras = await creditExtras(outlet.id);
   res.json(await Promise.all(rows.map((row) => withPhoto(withCredit(row, extras)))));
@@ -2198,7 +2201,7 @@ app.get("/api/attendance", wrap(async (req, res) => {
      JOIN users u ON u.id = a.user_id
      WHERE a.outlet_id = $1 AND ($2::uuid IS NULL OR a.user_id = $2::uuid)
      ORDER BY a.check_in DESC`,
-    [outlet.id, req.query.partyId || null],
+    [outlet.id, req.user.role === "employee" ? req.user.id : (req.query.partyId || null)],
   );
   res.json(rows.map((row) => ({
     id: row.id,
@@ -2303,7 +2306,7 @@ app.post("/api/support-tickets", wrap(async (req, res) => {
   const category = String(req.body?.category ?? "").trim();
   let outletId = req.body?.outletId ? String(req.body.outletId) : null;
   if (outletId) {
-    if (req.user.role === "attendance") {
+    if (req.user.role === "admin") {
       const found = await pool.query(`SELECT id FROM outlets WHERE id = $1`, [outletId]);
       if (!found.rows[0]) throw bad("Outlet not found.", 404);
     } else {
