@@ -11,6 +11,7 @@ export function config(env = process.env) {
     appSecret: env.WHATSAPP_APP_SECRET || "",
     accessToken: env.WHATSAPP_ACCESS_TOKEN || "",
     phoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID || "",
+    businessAccountId: env.WHATSAPP_BUSINESS_ACCOUNT_ID || "",
     apiVersion: env.WHATSAPP_API_VERSION || "v23.0",
     language: env.WHATSAPP_TEMPLATE_LANGUAGE || "en",
     reminderTemplate: env.WHATSAPP_TEMPLATE_CREDIT_REMINDER || "petrozz_credit_reminder",
@@ -21,6 +22,59 @@ export function config(env = process.env) {
 }
 
 export const canSend = (cfg) => Boolean(cfg.accessToken && cfg.phoneNumberId);
+export const canManageTemplates = (cfg) => Boolean(cfg.accessToken && cfg.businessAccountId);
+
+/** The two Utility templates Petrozz sends. Variables are filled in this order by the send routes. */
+export function templateDefinitions(cfg) {
+  return [
+    {
+      key: "credit_reminder",
+      name: cfg.reminderTemplate,
+      text: "Hello {{1}}, this is a reminder from {{2}}. Your outstanding balance is ₹{{3}}, of which ₹{{4}} is overdue. Please settle at the earliest. Thank you.",
+      example: ["Ravi", "Bright Fuel Station", "15,000", "4,000"],
+    },
+    {
+      key: "bill",
+      name: cfg.billTemplate,
+      text: "Hello {{1}}, thank you for visiting {{2}}. Your bill {{3}} for ₹{{4}} is ready: {{5}}",
+      example: ["Ravi", "Bright Fuel Station", "OUT-00001", "1,250", "https://petrozz.fintoz.co/bill/abc123"],
+    },
+  ];
+}
+
+export function templateCreateBody(def, language) {
+  return {
+    name: def.name,
+    language,
+    category: "UTILITY",
+    components: [{ type: "BODY", text: def.text, example: { body_text: [def.example] } }],
+  };
+}
+
+async function graph(cfg, fetchImpl, path, init = {}) {
+  const response = await fetchImpl(`https://graph.facebook.com/${cfg.apiVersion}/${path}`, {
+    ...init,
+    headers: { Authorization: `Bearer ${cfg.accessToken}`, "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(15000),
+  });
+  const data = await response.json().catch(() => ({}));
+  return { ok: response.ok, status: response.status, data };
+}
+
+/** Meta's own list of the templates on our WhatsApp Business Account. */
+export async function listTemplates(cfg, fetchImpl) {
+  const result = await graph(cfg, fetchImpl, `${cfg.businessAccountId}/message_templates?fields=name,language,status,category,rejected_reason,quality_score,components&limit=100`);
+  if (!result.ok) throw new Error(String(result.data?.error?.message || `Meta returned ${result.status}.`));
+  return (result.data?.data ?? []).map((t) => ({
+    id: t.id,
+    name: t.name,
+    language: t.language,
+    status: t.status,
+    category: t.category,
+    rejectedReason: t.rejected_reason && t.rejected_reason !== "NONE" ? t.rejected_reason : "",
+    body: (t.components ?? []).find((c) => c.type === "BODY")?.text ?? "",
+  }));
+}
 
 /** Digits only, with India's 91 added to a 10-digit number. Null when it cannot be a mobile number. */
 export function normalizePhone(value) {
@@ -125,12 +179,41 @@ export function registerPublicWhatsapp(app, { pool, wrap, env = process.env, log
   }));
 }
 
-export function registerWhatsapp(app, { pool, wrap, bad, env = process.env, fetchImpl = fetch, outletAccess = assertOutlet }) {
+export function registerWhatsapp(app, { pool, wrap, bad, requireSuper, env = process.env, fetchImpl = fetch, outletAccess = assertOutlet }) {
+  // Sending checks the template first, so a missing or unapproved one gives a clear message instead of Meta's error.
+  // Looked up at most once a minute; if Meta cannot be reached, sending is still attempted.
+  let templateCache = { at: 0, list: null };
+  async function templatesNow(cfg, force = false) {
+    if (!canManageTemplates(cfg)) return null;
+    if (!force && templateCache.list && Date.now() - templateCache.at < 60_000) return templateCache.list;
+    try {
+      templateCache = { at: Date.now(), list: await listTemplates(cfg, fetchImpl) };
+    } catch {
+      return templateCache.list;
+    }
+    return templateCache.list;
+  }
+  async function assertTemplateReady(cfg, name) {
+    const list = await templatesNow(cfg);
+    if (!list) return;
+    const found = list.filter((t) => t.name === name);
+    if (!found.length) throw bad(`The WhatsApp template "${name}" has not been created yet. A super admin can create it under Admin > WhatsApp.`, 409);
+    const ready = found.find((t) => t.language === cfg.language && t.status === "APPROVED");
+    if (ready) return;
+    const sameLanguage = found.find((t) => t.language === cfg.language);
+    if (!sameLanguage) {
+      throw bad(`The template "${name}" exists in ${found.map((t) => t.language).join(", ")} but not in "${cfg.language}". Set WHATSAPP_TEMPLATE_LANGUAGE to match.`, 409);
+    }
+    const state = sameLanguage.status === "PENDING" ? "is still waiting for Meta's approval" : `is ${String(sameLanguage.status).toLowerCase()}${sameLanguage.rejectedReason ? ` (${sameLanguage.rejectedReason.toLowerCase().replace(/_/g, " ")})` : ""}`;
+    throw bad(`The template "${name}" ${state}.`, 409);
+  }
+
   async function deliver({ user, outletId, kind, to, template, params, preview }) {
     const cfg = config(env);
     if (!canSend(cfg)) throw bad("WhatsApp sending is not set up yet.", 503);
     const phone = normalizePhone(to);
     if (!phone) throw bad("Enter a valid mobile number.");
+    await assertTemplateReady(cfg, template);
     const today = await pool.query(
       `SELECT count(*)::int AS n FROM whatsapp_messages WHERE outlet_id = $1 AND direction = 'out' AND created_at > now() - interval '1 day'`,
       [outletId],
@@ -209,5 +292,51 @@ export function registerWhatsapp(app, { pool, wrap, bad, env = process.env, fetc
     const params = [name, outlet.name, bill.bill_no, inr(bill.total), link];
     const preview = `Hello ${name}, your bill ${bill.bill_no} from ${outlet.name} for ₹${inr(bill.total)}: ${link}`;
     res.json(await deliver({ user: req.user, outletId: outlet.id, kind: "bill", to: req.body?.phone || bill.mobile, template: cfg.billTemplate, params, preview }));
+  }));
+
+  app.get("/api/admin/whatsapp/templates", wrap(async (req, res) => {
+    requireSuper(req.user);
+    res.set("Cache-Control", "no-store");
+    const cfg = config(env);
+    if (!canManageTemplates(cfg)) throw bad("Set WHATSAPP_BUSINESS_ACCOUNT_ID and WHATSAPP_ACCESS_TOKEN to manage templates.", 503);
+    let templates;
+    try {
+      templates = await listTemplates(cfg, fetchImpl);
+    } catch (error) {
+      throw bad(`Meta could not list the templates. ${error instanceof Error ? error.message : ""}`.trim(), 502);
+    }
+    templateCache = { at: Date.now(), list: templates };
+    const wanted = templateDefinitions(cfg).map((def) => {
+      const mine = templates.filter((t) => t.name === def.name);
+      const current = mine.find((t) => t.language === cfg.language);
+      return { key: def.key, name: def.name, language: cfg.language, text: def.text, status: current ? current.status : mine.length ? "WRONG_LANGUAGE" : "MISSING", foundLanguages: mine.map((t) => t.language) };
+    });
+    res.json({ language: cfg.language, wanted, templates });
+  }));
+
+  app.post("/api/admin/whatsapp/templates/setup", wrap(async (req, res) => {
+    requireSuper(req.user);
+    res.set("Cache-Control", "no-store");
+    const cfg = config(env);
+    if (!canManageTemplates(cfg)) throw bad("Set WHATSAPP_BUSINESS_ACCOUNT_ID and WHATSAPP_ACCESS_TOKEN to manage templates.", 503);
+    let existing;
+    try {
+      existing = await listTemplates(cfg, fetchImpl);
+    } catch (error) {
+      throw bad(`Meta could not list the templates. ${error instanceof Error ? error.message : ""}`.trim(), 502);
+    }
+    const results = [];
+    for (const def of templateDefinitions(cfg)) {
+      if (existing.some((t) => t.name === def.name && t.language === cfg.language)) {
+        results.push({ name: def.name, outcome: "already there" });
+        continue;
+      }
+      const created = await graph(cfg, fetchImpl, `${cfg.businessAccountId}/message_templates`, { method: "POST", body: JSON.stringify(templateCreateBody(def, cfg.language)) });
+      results.push(created.ok
+        ? { name: def.name, outcome: "submitted", status: created.data?.status ?? "PENDING" }
+        : { name: def.name, outcome: "failed", error: String(created.data?.error?.error_user_msg || created.data?.error?.message || `Meta returned ${created.status}.`).slice(0, 400) });
+    }
+    templateCache = { at: 0, list: null };
+    res.json({ results });
   }));
 }

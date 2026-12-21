@@ -155,3 +155,91 @@ test("webhook verifies, tracks delivery receipts in order, logs replies; sending
     await db.close();
   }
 });
+
+test("templates: sending is checked against Meta's list, and a super admin can list and create the Petrozz templates", async () => {
+  const db = new PGlite();
+  const outletId = "00000000-0000-4000-8000-000000000002";
+  const userId = "00000000-0000-4000-8000-000000000004";
+  let role = "owner";
+  let templates = [];
+  const calls = [];
+  let server;
+  try {
+    await db.exec(`
+      CREATE TABLE users (id uuid PRIMARY KEY);
+      CREATE TABLE outlets (id uuid PRIMARY KEY, name text);
+      INSERT INTO users VALUES ('${userId}');
+      INSERT INTO outlets VALUES ('${outletId}', 'Test Station');
+    `);
+    await db.exec(readFileSync(new URL("../db/whatsapp.sql", import.meta.url), "utf8"));
+    const pool = { query: (sql, params) => db.query(sql, params) };
+    const bad = (message, status = 400) => Object.assign(new Error(message), { status });
+    const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
+    const requireSuper = (user) => { if (user.role !== "super_admin") throw bad("Only a super admin can do that.", 403); };
+    const env = { WHATSAPP_ACCESS_TOKEN: "at", WHATSAPP_PHONE_NUMBER_ID: "555", WHATSAPP_BUSINESS_ACCOUNT_ID: "waba1" };
+    const fetchImpl = async (url, init = {}) => {
+      calls.push({ url, method: init.method || "GET", body: init.body ? JSON.parse(init.body) : null });
+      if (url.includes("/message_templates") && (init.method || "GET") === "GET") {
+        return { ok: true, status: 200, json: async () => ({ data: templates }) };
+      }
+      if (url.includes("/message_templates")) return { ok: true, status: 200, json: async () => ({ id: "t1", status: "PENDING" }) };
+      return { ok: true, status: 200, json: async () => ({ messages: [{ id: "wamid.T" }] }) };
+    };
+    const outletAccess = async (db2, _u, id) => (await db2.query(`SELECT id, name FROM outlets WHERE id = $1`, [id])).rows[0];
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.user = { id: userId, role }; next(); });
+    registerWhatsapp(app, { pool, wrap, bad, requireSuper, env, fetchImpl, outletAccess });
+    app.use((error, _req, res, _next) => res.status(error.status || 500).json({ error: error.message }));
+    server = app.listen(0);
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const remind = () => fetch(`${base}/api/whatsapp/credit-reminder`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ outletId, name: "Ravi", phone: "9876543210", outstanding: 100 }) });
+    const t = (name, language, status, extra = {}) => ({ id: name, name, language, status, category: "UTILITY", components: [{ type: "BODY", text: "x" }], ...extra });
+
+    // Not created at all: a clear message, and nothing is sent to Meta's messages endpoint
+    let r = await remind();
+    assert.equal(r.status, 409);
+    assert.match((await r.json()).error, /has not been created yet/);
+    assert.equal(calls.some((c) => c.url.endsWith("/555/messages")), false);
+
+    // Created in another language
+    templates = [t("petrozz_credit_reminder", "en_US", "APPROVED")];
+    r = await fetch(`${base}/api/admin/whatsapp/templates`);
+    assert.equal(r.status, 403);
+    role = "super_admin";
+    const listing = await (await fetch(`${base}/api/admin/whatsapp/templates`)).json();
+    assert.equal(listing.wanted.find((w) => w.key === "credit_reminder").status, "WRONG_LANGUAGE");
+    assert.equal(listing.wanted.find((w) => w.key === "bill").status, "MISSING");
+    role = "owner";
+    r = await remind();
+    assert.match((await r.json()).error, /en_US but not in "en"/);
+
+    // Pending, then approved
+    templates = [t("petrozz_credit_reminder", "en", "PENDING")];
+    role = "super_admin";
+    await fetch(`${base}/api/admin/whatsapp/templates`);
+    role = "owner";
+    r = await remind();
+    assert.equal(r.status, 409);
+    assert.match((await r.json()).error, /waiting for Meta's approval/);
+    templates = [t("petrozz_credit_reminder", "en", "APPROVED")];
+    role = "super_admin";
+    await fetch(`${base}/api/admin/whatsapp/templates`);
+    role = "owner";
+    assert.equal((await remind()).status, 200);
+
+    // Setup creates only what is missing
+    role = "super_admin";
+    calls.length = 0;
+    const setup = await (await fetch(`${base}/api/admin/whatsapp/templates/setup`, { method: "POST" })).json();
+    assert.deepEqual(setup.results.map((x) => [x.name, x.outcome]), [["petrozz_credit_reminder", "already there"], ["petrozz_bill", "submitted"]]);
+    const posted = calls.filter((c) => c.method === "POST");
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].url, "https://graph.facebook.com/v23.0/waba1/message_templates");
+    assert.equal(posted[0].body.category, "UTILITY");
+    assert.equal(posted[0].body.components[0].example.body_text[0].length, 5);
+  } finally {
+    server?.close();
+    await db.close();
+  }
+});

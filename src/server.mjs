@@ -2250,7 +2250,7 @@ registerWrites(app, { pool, wrap, bad, assertOutlet });
 registerBlog(app, { pool, wrap, bad, requireSuper });
 registerVideoTutorials(app, { pool, wrap, bad, requireSuper });
 registerSeo(app, { pool, wrap, bad, requireSuper });
-registerWhatsapp(app, { pool, wrap, bad });
+registerWhatsapp(app, { pool, wrap, bad, requireSuper });
 
 function ticketDto(row) {
   return {
