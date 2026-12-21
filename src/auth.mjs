@@ -14,12 +14,16 @@ const LOGIN_ROLES = [
   "employee",
 ];
 
-export function signToken(user) {
-  return jwt.sign(
-    { sub: user.id, dealerId: user.settings_id, role: user.role },
-    process.env.JWT_SECRET,
-    { expiresIn: "12h" },
-  );
+/** True when the request comes from the Petrozz or Amigozz mobile app, which sends "X-Client: mobile". */
+export function isMobileClient(req) {
+  return String(req?.headers?.["x-client"] ?? "").trim().toLowerCase() === "mobile";
+}
+
+/** Web sessions end after 12 hours. Mobile app sessions have no expiry and last until the user signs out. */
+export function signToken(user, { mobile = false } = {}) {
+  const claims = { sub: user.id, dealerId: user.settings_id, role: user.role };
+  if (mobile) return jwt.sign({ ...claims, client: "mobile" }, process.env.JWT_SECRET);
+  return jwt.sign(claims, process.env.JWT_SECRET, { expiresIn: "12h" });
 }
 
 export function requireAuth(pool) {
@@ -28,7 +32,9 @@ export function requireAuth(pool) {
     const token = header.startsWith("Bearer ") ? header.slice(7) : "";
     if (!token) return res.status(401).json({ error: "Sign in required." });
     try {
-      const payload = jwt.verify(token, process.env.JWT_SECRET, { maxAge: "12h" });
+      // The signature is always checked below; the claim only picks whether the 12 hour limit applies.
+      const mobile = jwt.decode(token)?.client === "mobile";
+      const payload = jwt.verify(token, process.env.JWT_SECRET, mobile ? {} : { maxAge: "12h" });
       const { rows } = await pool.query(
         `SELECT * FROM users WHERE id = $1 AND active = true`,
         [payload.sub],

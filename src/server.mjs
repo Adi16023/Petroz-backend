@@ -4,7 +4,7 @@ import express from "express";
 import cors from "cors";
 import { migrate } from "../db/migrate.mjs";
 import { createPool } from "../db/pool.mjs";
-import { assertOutlet, login, outletIdsFor, requireAuth, signToken } from "./auth.mjs";
+import { assertOutlet, isMobileClient, login, outletIdsFor, requireAuth, signToken } from "./auth.mjs";
 import { ensureDemo } from "./demo.mjs";
 import { ensureAttendanceUser, ensureSeed, ensureSuperAdmin } from "./seed.mjs";
 import { promoteDueShifts } from "./shift-entry.mjs";
@@ -240,7 +240,7 @@ app.post("/api/login", wrap(async (req, res) => {
   const outletIds = await outletIdsFor(pool, user);
   const business = await loadBusinessSettings(pool, user.settings_id);
   res.json({
-    token: signToken(user),
+    token: signToken(user, { mobile: isMobileClient(req) }),
     user: partyDto({ ...user, ...business, outlet_ids: outletIds }),
   });
 }));
