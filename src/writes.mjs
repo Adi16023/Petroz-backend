@@ -11,6 +11,7 @@ import { judgeFace, loadTemplate, registerFace } from "./face.mjs";
 import { registerPeople } from "./people.mjs";
 import { signedUrl } from "./files.mjs";
 import { assertPunchAllowed, fenceOf, judgePunch, parseGeoBody, validPoint } from "./geofence.mjs";
+import { assertFaceMatched, assertQrCode, MODES, modeOf, newQrSecret, QR_MANAGER_ROLES, qrCodeFor, strictFence } from "./qr-punch.mjs";
 import { assertLinkedShiftDsrEditable, assertShiftDsrEditable } from "./shift-dsr-lock.mjs";
 
 const PAY_MODES = ["cash", "upi", "pos", "card", "credit", "neft", "rtgs", "imps", "cheque", "bank"];
@@ -1563,6 +1564,41 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     res.json({ id: row.id });
   }));
 
+  // ---------- Workplace QR code ----------
+  // Admin and HR print the code; with "required" on, employees check in and out by scanning it inside the area.
+  async function qrOutlet(req) {
+    if (!QR_MANAGER_ROLES.includes(req.user.role)) throw bad("Only the dealer, a manager, an admin or HR can manage the QR code.", 403);
+    return assertOutlet(pool, req.user, req.params.id);
+  }
+  async function qrSecretFor(outlet, replace = false) {
+    const { rows } = await pool.query(
+      `UPDATE outlets SET qr_secret = ${replace ? "$2" : "COALESCE(qr_secret, $2)"} WHERE id = $1 RETURNING qr_secret`,
+      [outlet.id, newQrSecret()],
+    );
+    return rows[0].qr_secret;
+  }
+  app.get("/api/outlets/:id/qr", wrap(async (req, res) => {
+    const outlet = await qrOutlet(req);
+    const secret = await qrSecretFor(outlet);
+    res.json({ code: qrCodeFor(outlet.id, secret), mode: modeOf(outlet), hasArea: Boolean(fenceOf(outlet)) });
+  }));
+  // Exactly one way to check in is on: gps, face or qr. Face and qr are judged against the geofence, so it must be set.
+  app.put("/api/outlets/:id/attendance-mode", wrap(async (req, res) => {
+    const outlet = await qrOutlet(req);
+    const mode = String(req.body?.mode ?? "");
+    if (!MODES.includes(mode)) throw bad("Choose GPS, face or QR.");
+    if (mode !== "gps" && !fenceOf(outlet)) throw bad("Set the geofence first. Face and QR check-in are checked against it.");
+    await pool.query(`UPDATE outlets SET attendance_mode = $2 WHERE id = $1`, [outlet.id, mode]);
+    await log(req.user, outlet.id, "updated", `Check-in method set to ${mode.toUpperCase()}`, "outlets", outlet.id);
+    res.json({ mode });
+  }));
+  app.post("/api/outlets/:id/qr/rotate", wrap(async (req, res) => {
+    const outlet = await qrOutlet(req);
+    const secret = await qrSecretFor(outlet, true);
+    await log(req.user, outlet.id, "updated", "QR code replaced", "outlets", outlet.id);
+    res.json({ code: qrCodeFor(outlet.id, secret), mode: modeOf(outlet), hasArea: Boolean(fenceOf(outlet)) });
+  }));
+
   function punchAt(value) {
     if (value == null || value === "") return new Date();
     const ms = Date.parse(value);
@@ -1582,10 +1618,16 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     const lat = req.body?.lat == null ? null : Number(req.body.lat);
     const lng = req.body?.lng == null ? null : Number(req.body.lng);
     const accuracy = req.body?.accuracy == null ? null : Number(req.body.accuracy);
-    const verdict = manual ? null : judgePunch({ fence, lat, lng, accuracy, mocked: req.body?.mocked === true });
-    if (verdict) assertPunchAllowed(fence, verdict);
+    // Face and QR mode: the employee must pass that check, and only from inside the area. GPS mode keeps the area's own setting.
+    const mode = modeOf(outlet);
+    const strict = !manual && employee && mode !== "gps";
+    const judged = strict ? strictFence(fence) : fence;
+    if (strict && mode === "qr") assertQrCode(outlet, req.body?.qrCode);
+    const verdict = manual ? null : judgePunch({ fence: judged, lat, lng, accuracy, mocked: req.body?.mocked === true });
+    if (verdict) assertPunchAllowed(judged, verdict);
     // Self check-ins are compared with the enrolled face. A mismatch or a missing vector is flagged for admin and HR, not blocked.
     const face = manual ? { state: null, ok: null, score: null } : judgeFace({ template: await loadTemplate(pool, party), vector: req.body?.faceEmbedding, model: String(req.body?.faceModel ?? "") || undefined });
+    if (strict && mode === "face") assertFaceMatched(face);
     const hasPoint = lat != null && lng != null && validPoint(lat, lng);
     const { rows } = await pool.query(
       `INSERT INTO attendance (user_id, outlet_id, check_in, gps_ok, geofence_ok, selfie, spoof, device, manual_by, lat, lng, gps_accuracy, face_ok, face_score)
@@ -1608,7 +1650,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
         face.score,
       ],
     );
-    await log(req.user, outlet.id, "check-in", req.body?.manual ? "Manual check-in" : "GPS check-in", "attendance", rows[0].id);
+    await log(req.user, outlet.id, "check-in", req.body?.manual ? "Manual check-in" : strict ? `${mode === "qr" ? "QR" : "Face"} check-in` : "GPS check-in", "attendance", rows[0].id);
     res.status(201).json({ id: rows[0].id, faceState: face.state ?? null });
   }));
 
@@ -1616,10 +1658,20 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     const found = await pool.query(`SELECT id, outlet_id, user_id, check_in, check_out FROM attendance WHERE id = $1`, [req.params.id]);
     const row = found.rows[0];
     if (!row) throw bad("Attendance not found.", 404);
-    await assertOutlet(pool, req.user, row.outlet_id);
+    const outlet = await assertOutlet(pool, req.user, row.outlet_id);
+    const outMode = req.user.role === "employee" ? modeOf(outlet) : "gps";
     if (req.user.role === "employee") {
       if (row.user_id !== req.user.id) throw bad("You can only change your own attendance.", 403);
       if (!req.body?.checkOut || req.body?.edit || req.body?.checkIn) throw bad("You can only check yourself out.", 403);
+      if (outMode !== "gps") {
+        // Checking out works like checking in: the same check, from inside the area.
+        const judged = strictFence(fenceOf(outlet));
+        if (outMode === "qr") assertQrCode(outlet, req.body?.qrCode);
+        if (outMode === "face") assertFaceMatched(judgeFace({ template: await loadTemplate(pool, req.user.id), vector: req.body?.faceEmbedding, model: String(req.body?.faceModel ?? "") || undefined }));
+        const lat = req.body?.lat == null ? null : Number(req.body.lat);
+        const lng = req.body?.lng == null ? null : Number(req.body.lng);
+        assertPunchAllowed(judged, judgePunch({ fence: judged, lat, lng, accuracy: req.body?.accuracy == null ? null : Number(req.body.accuracy), mocked: req.body?.mocked === true }));
+      }
     }
     if (req.body?.edit) {
       const checkIn = punchAt(req.body?.checkIn);
@@ -1649,7 +1701,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     const checkOut = punchAt(req.body?.at);
     if (checkOut.getTime() <= new Date(row.check_in).getTime()) throw bad("Check out must be after check in.");
     await pool.query(`UPDATE attendance SET check_out = $2 WHERE id = $1`, [row.id, checkOut.toISOString()]);
-    await log(req.user, row.outlet_id, "check-out", row.check_out ? "Updated check-out time" : "Checked out", "attendance", row.id);
+    await log(req.user, row.outlet_id, "check-out", row.check_out ? "Updated check-out time" : outMode === "qr" ? "QR check-out" : outMode === "face" ? "Face check-out" : "Checked out", "attendance", row.id);
     res.json({ id: row.id });
   }));
 
@@ -2337,6 +2389,8 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
         `UPDATE outlets SET geo_lat = $2, geo_lng = $3, geo_radius = $4, geo_enforce = $5 WHERE id = $1`,
         [outlet.id, geo?.lat ?? null, geo?.lng ?? null, geo?.radius ?? null, geo?.enforce ?? false],
       );
+      // Face and QR check-in are judged against the area, so they cannot stay on once the area is gone.
+      if (!geo) await pool.query(`UPDATE outlets SET attendance_mode = 'gps' WHERE id = $1`, [outlet.id]);
       await log(req.user, outlet.id, "updated", geo ? `Check-in area set (${geo.radius} m${geo.enforce ? ", enforced" : ""})` : "Check-in area removed", "outlets", outlet.id);
     }
     if (touchesProfile) {

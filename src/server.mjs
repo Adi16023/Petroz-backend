@@ -763,7 +763,8 @@ app.get("/api/outlets", wrap(async (req, res) => {
             business_type AS "businessType", opens_at AS "opensAt", closes_at AS "closesAt",
             open_days AS "openDays", next_bill_no AS "nextBillNo", bill, messages,
             CASE WHEN geo_lat IS NULL OR geo_lng IS NULL OR geo_radius IS NULL THEN NULL
-                 ELSE json_build_object('lat', geo_lat, 'lng', geo_lng, 'radius', geo_radius, 'enforce', geo_enforce) END AS geo
+                 ELSE json_build_object('lat', geo_lat, 'lng', geo_lng, 'radius', geo_radius, 'enforce', geo_enforce) END AS geo,
+            attendance_mode AS "attendanceMode"
      FROM outlets WHERE id = ANY($1::uuid[]) ORDER BY name`,
     [ids],
   );

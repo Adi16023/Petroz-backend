@@ -115,7 +115,7 @@ export async function assertOutlet(pool, user, outletId) {
   }
   const { rows } = await pool.query(
     `SELECT id, settings_id, name, code, brand, address, city, state, pincode, phone, gstin, owner_whatsapp, next_bill_no, bill,
-            geo_lat, geo_lng, geo_radius, geo_enforce
+            geo_lat, geo_lng, geo_radius, geo_enforce, qr_secret, attendance_mode
      FROM outlets WHERE id = $1`,
     [outletId],
   );
