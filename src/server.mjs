@@ -2219,6 +2219,8 @@ app.get("/api/attendance", wrap(async (req, res) => {
     lat: row.lat,
     lng: row.lng,
     gpsAccuracy: row.gps_accuracy,
+    faceOk: row.face_ok,
+    faceScore: row.face_score,
   })));
 }));
 

@@ -7,6 +7,8 @@ import { registerShiftEntry } from "./shift-entry.mjs";
 import { registerExpenseCategories } from "./expense-categories.mjs";
 import { assertCashierIds, assertShiftCashiers } from "./shift-cashiers.mjs";
 import { refreshShiftFuelRates } from "./shift-fuel-rates.mjs";
+import { judgeFace, loadTemplate, registerFace } from "./face.mjs";
+import { registerPeople } from "./people.mjs";
 import { assertPunchAllowed, fenceOf, judgePunch, parseGeoBody, validPoint } from "./geofence.mjs";
 import { assertLinkedShiftDsrEditable, assertShiftDsrEditable } from "./shift-dsr-lock.mjs";
 
@@ -873,7 +875,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
   }));
 
   app.post("/api/payroll/process", wrap(async (req, res) => {
-    if (!["owner", "manager", "super_admin"].includes(req.user.role)) throw bad("Only the dealer can process payroll.", 403);
+    if (!["owner", "manager", "super_admin", "admin", "hr"].includes(req.user.role)) throw bad("Only the dealer can process payroll.", 403);
     const outlet = await assertOutlet(pool, req.user, req.body?.outletId);
     const ids = Array.isArray(req.body?.ids) ? req.body.ids.filter(Boolean) : [];
     if (!ids.length) throw bad("Nothing to send.");
@@ -1581,10 +1583,12 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
     const accuracy = req.body?.accuracy == null ? null : Number(req.body.accuracy);
     const verdict = manual ? null : judgePunch({ fence, lat, lng, accuracy, mocked: req.body?.mocked === true });
     if (verdict) assertPunchAllowed(fence, verdict);
+    // Self check-ins are compared with the enrolled face. A mismatch or a missing vector is flagged for admin and HR, not blocked.
+    const face = manual ? { state: null, ok: null, score: null } : judgeFace({ template: await loadTemplate(pool, party), vector: req.body?.faceEmbedding, model: String(req.body?.faceModel ?? "") || undefined });
     const hasPoint = lat != null && lng != null && validPoint(lat, lng);
     const { rows } = await pool.query(
-      `INSERT INTO attendance (user_id, outlet_id, check_in, gps_ok, geofence_ok, selfie, spoof, device, manual_by, lat, lng, gps_accuracy)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      `INSERT INTO attendance (user_id, outlet_id, check_in, gps_ok, geofence_ok, selfie, spoof, device, manual_by, lat, lng, gps_accuracy, face_ok, face_score)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
        RETURNING id`,
       [
         party,
@@ -1599,10 +1603,12 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
         !manual && hasPoint ? lat : null,
         !manual && hasPoint ? lng : null,
         !manual && hasPoint && Number.isFinite(accuracy) ? accuracy : null,
+        face.ok,
+        face.score,
       ],
     );
     await log(req.user, outlet.id, "check-in", req.body?.manual ? "Manual check-in" : "GPS check-in", "attendance", rows[0].id);
-    res.status(201).json({ id: rows[0].id });
+    res.status(201).json({ id: rows[0].id, faceState: face.state ?? null });
   }));
 
   app.patch("/api/attendance/:id", wrap(async (req, res) => {
@@ -2592,5 +2598,7 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
   }));
 
   registerExpenseCategories(app, { pool, wrap, bad, assertOutlet });
+  registerFace(app, { pool, wrap, log });
+  registerPeople(app, { pool, wrap, assertOutlet, log });
   registerShiftEntry(app, { pool, wrap, bad, assertOutlet, log, money, round2, payMode });
 }
