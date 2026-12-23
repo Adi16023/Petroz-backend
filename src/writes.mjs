@@ -9,6 +9,7 @@ import { assertCashierIds, assertShiftCashiers } from "./shift-cashiers.mjs";
 import { refreshShiftFuelRates } from "./shift-fuel-rates.mjs";
 import { judgeFace, loadTemplate, registerFace } from "./face.mjs";
 import { registerPeople } from "./people.mjs";
+import { signedUrl } from "./files.mjs";
 import { assertPunchAllowed, fenceOf, judgePunch, parseGeoBody, validPoint } from "./geofence.mjs";
 import { assertLinkedShiftDsrEditable, assertShiftDsrEditable } from "./shift-dsr-lock.mjs";
 
@@ -2599,6 +2600,6 @@ export function registerWrites(app, { pool, wrap, bad, assertOutlet }) {
 
   registerExpenseCategories(app, { pool, wrap, bad, assertOutlet });
   registerFace(app, { pool, wrap, log });
-  registerPeople(app, { pool, wrap, assertOutlet, log });
+  registerPeople(app, { pool, wrap, assertOutlet, log, signedUrl });
   registerShiftEntry(app, { pool, wrap, bad, assertOutlet, log, money, round2, payMode });
 }

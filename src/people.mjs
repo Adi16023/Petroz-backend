@@ -63,7 +63,7 @@ export function orgRows(users) {
   });
 }
 
-export function registerPeople(app, { pool, wrap, assertOutlet, log }) {
+export function registerPeople(app, { pool, wrap, assertOutlet, log, signedUrl }) {
   const manager = (user) => { if (!canManage(user)) throw bad("Only an admin or HR can do this.", 403); };
 
   // The whole team's names, roles and reporting lines. Everyone in the business can see who works where.
@@ -74,7 +74,25 @@ export function registerPeople(app, { pool, wrap, assertOutlet, log }) {
        WHERE settings_id = $1 AND active = true AND role IN ('admin', 'hr', 'employee', 'manager', 'staff')
          AND (outlet_id IS NULL OR outlet_id = $2)
        ORDER BY name`, [outlet.settings_id, outlet.id]);
-    res.json(orgRows(rows));
+    const chart = orgRows(rows);
+    const photos = await Promise.all(rows.map((row) => row.profile?.photoKey ? signedUrl(row.profile.photoKey) : null));
+    res.json(chart.map((person, i) => ({ ...person, photoUrl: photos[i] })));
+  }));
+
+  // ---------- My profile photo ----------
+  // The picture is uploaded with POST /api/files (kind "avatar"); this attaches it to the signed-in person.
+  app.put("/api/me/photo", wrap(async (req, res) => {
+    const key = String(req.body?.key ?? "");
+    const { rows } = await pool.query(
+      `SELECT id FROM files WHERE object_key = $1 AND kind = 'avatar' AND created_by = $2`, [key, req.user.id]);
+    if (!rows[0]) throw bad("Upload the photo first.");
+    await pool.query(`UPDATE users SET profile = COALESCE(profile, '{}'::jsonb) || jsonb_build_object('photoKey', $2::text) WHERE id = $1`, [req.user.id, key]);
+    res.json({ photoUrl: await signedUrl(key) });
+  }));
+
+  app.delete("/api/me/photo", wrap(async (req, res) => {
+    await pool.query(`UPDATE users SET profile = COALESCE(profile, '{}'::jsonb) - 'photoKey' WHERE id = $1`, [req.user.id]);
+    res.json({ photoUrl: null });
   }));
 
   // ---------- Announcements ----------

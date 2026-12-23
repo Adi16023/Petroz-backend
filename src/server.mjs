@@ -256,7 +256,8 @@ app.use("/api", auth);
 app.get("/api/me", wrap(async (req, res) => {
   const outletIds = await outletIdsFor(pool, req.user);
   const business = await loadBusinessSettings(pool, req.user.settings_id);
-  res.json(partyDto({ ...req.user, ...business, outlet_ids: outletIds }));
+  const photoKey = req.user.profile?.photoKey;
+  res.json({ ...partyDto({ ...req.user, ...business, outlet_ids: outletIds }), photoUrl: photoKey ? await signedUrl(photoKey) : null });
 }));
 
 function keptText(current, fallback) {
