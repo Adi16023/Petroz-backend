@@ -2297,8 +2297,13 @@ const ticketSelect = `
   LEFT JOIN outlets o ON o.id = t.outlet_id
 `;
 
+/** Fintoz's super admin, customer support and admin team answer every ticket. */
+function canAnswerTickets(user) {
+  return user.role === "super_admin" || user.role === "team_support" || user.role === "team_admin";
+}
+
 app.get("/api/support-tickets", wrap(async (req, res) => {
-  const mine = req.user.role === "super_admin" ? null : req.user.id;
+  const mine = canAnswerTickets(req.user) ? null : req.user.id;
   const { rows } = await pool.query(
     `${ticketSelect}
      WHERE ($1::uuid IS NULL OR t.user_id = $1 OR t.created_by = $1)
@@ -2355,7 +2360,7 @@ app.post("/api/support-tickets", wrap(async (req, res) => {
 }));
 
 app.patch("/api/support-tickets/:id", wrap(async (req, res) => {
-  if (req.user.role !== "super_admin") throw bad("Only a super admin can update a ticket.", 403);
+  if (!canAnswerTickets(req.user)) throw bad("Only Fintoz support can update a ticket.", 403);
   const status = req.body?.status === "closed" ? "closed" : "open";
   const reply = String(req.body?.reply ?? "");
   const { rows } = await pool.query(

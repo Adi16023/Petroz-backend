@@ -197,7 +197,8 @@ export function registerAdminPlatform(app, { pool, wrap, bad, requireSuper, env 
   }
 
   app.get("/api/admin/tenants", wrap(async (req, res) => {
-    requireSuper(req.user);
+    // The sales, support and admin team read the tenant list; only the super admin changes anything.
+    if (!["super_admin", "team_sales", "team_support", "team_admin"].includes(req.user.role)) requireSuper(req.user);
     res.json(await tenantRows());
   }));
 
