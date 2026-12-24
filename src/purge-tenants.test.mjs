@@ -55,3 +55,30 @@ test("it stops without changing anything when a name to keep is missing", async 
   await assert.rejects(purgeTenants(db, { keep: ["Charan", "Nobody"], apply: true, log: () => undefined }), /Nobody/);
   assert.equal(await count(db, "settings"), 3);
 });
+
+test("--apply also removes the tenants' files from object storage, and a dry run removes none", async () => {
+  const { db, ids } = await seeded();
+  const outlet = (await db.query(`SELECT id FROM outlets WHERE settings_id = $1`, [ids.drop])).rows[0].id;
+  const keepOutlet = (await db.query(`SELECT id FROM outlets WHERE settings_id = $1`, [ids.keep])).rows[0].id;
+  await db.query(`UPDATE products SET image_key = image_key`);
+  const stored = new Set([`${outlet}/bill/a.pdf`, `${outlet}/logo/b.png`, `${keepOutlet}/bill/c.pdf`, "platform/blog/d.png"]);
+  const removed = [];
+  const storage = {
+    list: async (prefix) => [...stored].filter((key) => key.startsWith(prefix)),
+    remove: async (keys) => { for (const key of keys) { stored.delete(key); removed.push(key); } return keys.length; },
+  };
+  await purgeTenants(db, { keep: ["Charan", "G Company"], storage, log: () => undefined });
+  assert.equal(removed.length, 0);
+  await purgeTenants(db, { keep: ["Charan", "G Company"], storage, apply: true, log: () => undefined });
+  assert.deepEqual(removed.sort(), [`${outlet}/bill/a.pdf`, `${outlet}/logo/b.png`].sort());
+  assert.deepEqual([...stored].sort(), [`${keepOutlet}/bill/c.pdf`, "platform/blog/d.png"].sort());
+});
+
+test("it refuses to delete the database rows when their files exist but storage is not configured", async () => {
+  const { db, ids } = await seeded();
+  const outlet = (await db.query(`SELECT id FROM outlets WHERE settings_id = $1`, [ids.drop])).rows[0].id;
+  await db.query(`UPDATE billing SET pdf_object_key = 'x' WHERE false`);
+  await db.query(`INSERT INTO files (outlet_id, settings_id, kind, name, content_type, object_key) VALUES ($1, $2, 'bill', 'a.pdf', 'application/pdf', 'k/a.pdf')`, [outlet, ids.drop]);
+  await assert.rejects(purgeTenants(db, { keep: ["Charan", "G Company"], apply: true, log: () => undefined }), /storage is not configured/);
+  assert.equal(await count(db, "settings"), 3);
+});
