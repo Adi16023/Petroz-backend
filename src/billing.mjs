@@ -184,6 +184,21 @@ export function registerBilling(app, { pool, wrap, bad, requireSuper }) {
     res.json(rows.map((row) => ({ ...row, percent_off: asNumber(row.percent_off) })));
   }));
 
+
+  /** Sets the day a tenant's plan runs out, for example to extend it. A day in the past makes the tenant inactive now. */
+  app.patch("/api/admin/subscriptions/:settingsId/expiry", wrap(async (req, res) => {
+    requireSuper(req.user);
+    const day = String(req.body?.expiresOn ?? "");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || Number.isNaN(Date.parse(day))) throw bad("Pick an expiry date.");
+    const { rowCount } = await pool.query(
+      "UPDATE subscriptions SET expires_on = $1::date, status = CASE WHEN $1::date > current_date THEN 'active' ELSE 'expired' END WHERE settings_id = $2",
+      [day, req.params.settingsId],
+    );
+    if (!rowCount) throw bad("That tenant has no subscription.", 404);
+    clearPageCache();
+    res.json({ ok: true });
+  }));
+
   /** Every tenant with the plan it is on, and the history of plan changes. */
   app.get("/api/admin/upgrades", wrap(async (req, res) => {
     canRead(req.user);

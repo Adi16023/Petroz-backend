@@ -139,6 +139,15 @@ test("plans, FREE100, and existing tenants subscribed on Pro with a paid cash in
     assert.deepEqual([row.status, row.grace], ["active", 30]);
     await sql("DELETE FROM settings WHERE id = $1", [fresh]);
 
+    // The super admin can move a tenant's expiry date.
+    const ex = (await get("/admin/upgrades")).tenants.find((t) => t.name === "Madesh");
+    assert.equal((await send("PATCH", `/admin/subscriptions/${ex.id}/expiry`, { expiresOn: "not a date" })).status, 400);
+    assert.equal((await send("PATCH", `/admin/subscriptions/${ex.id}/expiry`, { expiresOn: "2000-01-01" })).status, 200);
+    assert.equal(await planExpired(pool, ex.id), true);
+    assert.equal((await get("/admin/subscriptions")).find((x) => x.tenant === "Madesh").status, "expired");
+    assert.equal((await send("PATCH", `/admin/subscriptions/${ex.id}/expiry`, { expiresOn: "2099-01-01" })).status, 200);
+    assert.equal(await planExpired(pool, ex.id), false);
+
     // The old spelling of the coupon is moved to FREE100 when the migration runs again.
     await db.exec(`INSERT INTO coupons (code, percent_off) VALUES ('Free100', 100); UPDATE subscriptions SET coupon_code = 'Free100'; UPDATE invoices SET coupon_code = 'Free100'; DELETE FROM coupons WHERE code = 'FREE100';`);
     await db.exec(billing);
