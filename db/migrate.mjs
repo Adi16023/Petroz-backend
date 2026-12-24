@@ -24,6 +24,7 @@ const whatsapp = fs.readFileSync(path.join(dir, "whatsapp.sql"), "utf8");
 const adminPlatform = fs.readFileSync(path.join(dir, "admin-platform.sql"), "utf8");
 const face = fs.readFileSync(path.join(dir, "face.sql"), "utf8");
 const people = fs.readFileSync(path.join(dir, "people.sql"), "utf8");
+const allowances = fs.readFileSync(path.join(dir, "allowances.sql"), "utf8");
 
 function directUrl(url) {
   if (!url) throw new Error("DATABASE_URL is not set.");
@@ -102,6 +103,7 @@ export async function migrate() {
     await client.query(adminPlatform);
     await client.query(face);
     await client.query(people);
+    await client.query(allowances);
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");
