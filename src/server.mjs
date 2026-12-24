@@ -18,6 +18,7 @@ import { registerBlog, registerPublicBlog } from "./blog.mjs";
 import { registerPublicVideoTutorials, registerVideoTutorials } from "./video-tutorials.mjs";
 import { registerPublicSeo, registerSeo } from "./seo.mjs";
 import { expireSubscriptions, PLAN_EXPIRED_MESSAGE, planExpired, registerBilling, startTrial } from "./billing.mjs";
+import { registerReports } from "./reports.mjs";
 import { pageAccess, pageGuard, registerFlags } from "./flags.mjs";
 import { registerTeam } from "./team.mjs";
 import { registerAdminPlatform, startHealthRecorder } from "./admin-platform.mjs";
@@ -2278,6 +2279,7 @@ registerAdminPlatform(app, { pool, wrap, bad, requireSuper });
 registerTeam(app, { pool, wrap, bad, requireSuper });
 registerBilling(app, { pool, wrap, bad, requireSuper });
 registerFlags(app, { pool, wrap, bad, requireSuper });
+registerReports(app, { pool, wrap, bad, requireSuper });
 
 function ticketDto(row) {
   return {
