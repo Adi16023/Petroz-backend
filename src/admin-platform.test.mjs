@@ -164,3 +164,16 @@ test("tenants are read from companies, add-ons toggle per company, and health is
     await db.close();
   }
 });
+
+test("failed checks of one outage are merged into a single incident", async () => {
+  const { mergeIncidents } = await import("./admin-platform.mjs");
+  const at = (min) => new Date(Date.UTC(2026, 0, 1, 10, 30 - min));
+  const merged = mergeIncidents([
+    { service: "w", status: "down", detail: "HTTP 530", checked_at: at(0) },
+    { service: "w", status: "down", detail: "HTTP 530", checked_at: at(5) },
+    { service: "w", status: "down", detail: "HTTP 530", checked_at: at(60) },
+    { service: "a", status: "down", detail: "HTTP 530", checked_at: at(60) },
+  ]);
+  assert.equal(merged.length, 3);
+  assert.equal(merged[0].checked_at.getTime(), at(5).getTime());
+});

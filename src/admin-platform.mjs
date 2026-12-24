@@ -115,6 +115,18 @@ export function dayStrip(rows, today = new Date()) {
   return days;
 }
 
+/** One incident per outage: failed checks of the same service, status and detail less than 15 minutes apart are merged, newest first, keeping the time the outage began. */
+export function mergeIncidents(events) {
+  const merged = [];
+  for (const event of events) {
+    const prev = merged[merged.length - 1];
+    const gap = prev ? new Date(prev.checked_at).getTime() - new Date(event.checked_at).getTime() : 0;
+    if (prev && prev.service === event.service && prev.status === event.status && prev.detail === event.detail && gap <= 15 * 60 * 1000) prev.checked_at = event.checked_at;
+    else merged.push({ ...event });
+  }
+  return merged;
+}
+
 export async function loadHistory(pool) {
   const days = await pool.query(
     `SELECT service,
@@ -134,7 +146,7 @@ export async function loadHistory(pool) {
   const events = await pool.query(
     `SELECT service, status, detail, checked_at FROM health_checks
      WHERE status IN ('down', 'degraded') AND checked_at > now() - interval '90 days'
-     ORDER BY checked_at DESC LIMIT 30`,
+     ORDER BY service, checked_at DESC LIMIT 200`,
   );
   return {
     days: (service) => dayStrip(days.rows.filter((row) => row.service === service)),
@@ -155,7 +167,10 @@ export function registerAdminPlatform(app, { pool, wrap, bad, requireSuper, env 
   app.get("/api/admin/health", wrap(async (req, res) => {
     requireSuper(req.user);
     const results = await runChecks({ pool, env, fetchImpl });
-    await recordChecks(pool, results);
+    // Opening the page checks live, but only adds to the history when the scheduled check is not already fresh,
+    // so reloading the page does not pile up checks (and duplicate incidents).
+    const last = (await pool.query("SELECT max(checked_at) AS at FROM health_checks")).rows[0]?.at;
+    if (!last || Date.now() - new Date(last).getTime() > 2 * 60 * 1000) await recordChecks(pool, results);
     const history = await loadHistory(pool);
     const labels = new Map([["api", "API"], ["database", "Database"], ["whatsapp", "WhatsApp"], ...names()]);
     res.json({
@@ -166,7 +181,7 @@ export function registerAdminPlatform(app, { pool, wrap, bad, requireSuper, env 
         checks: history.checks(result.key),
         days: history.days(result.key),
       })),
-      incidents: history.events.map((event) => ({
+      incidents: mergeIncidents(history.events).sort((a, b) => new Date(b.checked_at) - new Date(a.checked_at)).slice(0, 30).map((event) => ({
         service: labels.get(event.service) ?? event.service,
         status: event.status,
         detail: event.detail,
