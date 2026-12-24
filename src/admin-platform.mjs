@@ -306,7 +306,7 @@ export function registerAdminPlatform(app, { pool, wrap, bad, requireSuper, env 
     if (!ADDON_KEYS.includes(req.params.key)) throw bad("Unknown add-on.", 404);
     if (typeof req.body?.enabled !== "boolean") throw bad("Send enabled as true or false.");
     const found = await pool.query(`SELECT id FROM settings WHERE id = $1`, [req.params.id]);
-    if (!found.rows[0]) throw bad("Company not found.", 404);
+    if (!found.rows[0]) throw bad("Tenant not found.", 404);
     if (req.body.enabled) {
       const offered = await pool.query(`SELECT available FROM addon_settings WHERE addon = $1`, [req.params.key]);
       if (offered.rows[0] && offered.rows[0].available === false) throw bad("This add-on is not available to sell.", 409);
