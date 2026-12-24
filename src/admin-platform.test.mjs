@@ -64,6 +64,8 @@ test("tenants are read from companies, add-ons toggle per company, and health is
       INSERT INTO outlets (settings_id, name, city, brand) VALUES ('${settingsId}', 'Anna Nagar', 'Chennai', 'IOCL'), ('${settingsId}', 'Velachery', 'Chennai', 'IOCL');
     `);
     await db.exec(readFileSync(new URL("../db/admin-platform.sql", import.meta.url), "utf8"));
+    await db.exec(readFileSync(new URL("../db/billing.sql", import.meta.url), "utf8"));
+    await db.exec(readFileSync(new URL("../db/flags.sql", import.meta.url), "utf8"));
     const pool = { query: (sql, params) => db.query(sql, params) };
     const bad = (message, status = 400) => Object.assign(new Error(message), { status });
     const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
@@ -109,6 +111,11 @@ test("tenants are read from companies, add-ons toggle per company, and health is
     const overview = (await call("/admin/overview")).body;
     assert.deepEqual(overview.companies, { Petrozz: 1, Amigozz: 1 });
     assert.equal(overview.outlets, 2);
+    assert.deepEqual(overview.subscriptions, { active: 2, expired: 0, failed: 0 });
+    assert.equal(overview.revenue.total, 0);
+    assert.equal(overview.trials.length, 0);
+    assert.equal(overview.tenantList.length, 2);
+    assert.ok(Array.isArray(overview.usersByRole));
     assert.equal(overview.openTickets, 1);
     assert.equal(overview.growth.length, 6);
     assert.equal(overview.growth.at(-1).petrozz, 1);

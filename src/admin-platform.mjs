@@ -257,7 +257,44 @@ export function registerAdminPlatform(app, { pool, wrap, bad, requireSuper, env 
       const row = months.rows.find((item) => item.month === month);
       growth.push({ month, petrozz: row?.petrozz ?? 0, amigozz: row?.amigozz ?? 0 });
     }
+    // Billing numbers. The pie counts each tenant once: failed when its latest payment failed, else by subscription state.
+    // Trial tenants are active until their trial ends, so they sit in Active here and are also counted on their own.
+    const productOf = (kind) => tenantProduct(kind);
+    const subs = (await pool.query(
+      `SELECT sub.settings_id, s.tenant_kind, p.name AS plan, p.trial_days, sub.expires_on,
+              CASE WHEN sub.status = 'active' AND sub.expires_on <= current_date THEN 'expired' ELSE sub.status END AS status,
+              (SELECT pay.status FROM payments pay WHERE pay.settings_id = sub.settings_id ORDER BY pay.paid_at DESC LIMIT 1) AS last_payment
+       FROM subscriptions sub JOIN plans p ON p.id = sub.plan_id JOIN settings s ON s.id = sub.settings_id`,
+    )).rows;
+    const nameOf = new Map(tenants.map((tenant) => [tenant.id, tenant.name]));
+    const standing = { active: 0, expired: 0, failed: 0 };
+    for (const sub of subs) {
+      if (sub.last_payment === "failed") standing.failed += 1;
+      else if (sub.status === "active") standing.active += 1;
+      else standing.expired += 1;
+    }
+    const trials = subs.filter((sub) => sub.trial_days != null && sub.status === "active").map((sub) => ({
+      id: sub.settings_id, name: nameOf.get(sub.settings_id) ?? "Unnamed company", product: productOf(sub.tenant_kind), expiresOn: sub.expires_on,
+    }));
+    const paid = (await pool.query(
+      `SELECT s.tenant_kind, COALESCE(sum(pay.amount - pay.refunded), 0)::float AS total, count(*)::int AS payments
+       FROM payments pay JOIN settings s ON s.id = pay.settings_id WHERE pay.status IN ('paid', 'partly_refunded') GROUP BY s.tenant_kind`,
+    )).rows;
+    const revenue = { total: 0, payments: 0, Petrozz: 0, Amigozz: 0 };
+    for (const row of paid) {
+      const product = productOf(row.tenant_kind);
+      revenue.total += row.total; revenue.payments += row.payments; revenue[product] += row.total;
+    }
+    const roles = (await pool.query(
+      `SELECT s.tenant_kind, u.role::text AS role, count(*)::int AS n
+       FROM users u JOIN settings s ON s.id = u.settings_id WHERE u.active AND u.role <> 'super_admin' GROUP BY 1, 2 ORDER BY 3 DESC`,
+    )).rows.map((row) => ({ product: productOf(row.tenant_kind), role: row.role, count: row.n }));
     res.json({
+      subscriptions: standing,
+      trials,
+      revenue,
+      usersByRole: roles,
+      tenantList: tenants.map((tenant) => ({ id: tenant.id, name: tenant.name, product: tenant.product, users: tenant.users, outlets: tenant.outlets })),
       companies: { Petrozz: count("Petrozz"), Amigozz: count("Amigozz") },
       outlets: tenants.reduce((sum, tenant) => sum + tenant.outlets, 0),
       users: tenants.reduce((sum, tenant) => sum + tenant.users, 0),
