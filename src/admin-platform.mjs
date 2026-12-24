@@ -142,6 +142,7 @@ export async function loadHistory(pool) {
       const row = totals.rows.find((item) => item.service === service);
       return row && row.total ? Math.round((row.up / row.total) * 10000) / 100 : null;
     },
+    checks: (service) => totals.rows.find((item) => item.service === service)?.total ?? 0,
     events: events.rows,
   };
 }
@@ -162,6 +163,7 @@ export function registerAdminPlatform(app, { pool, wrap, bad, requireSuper, env 
       services: results.map((result) => ({
         ...result,
         uptime: history.uptime(result.key),
+        checks: history.checks(result.key),
         days: history.days(result.key),
       })),
       incidents: history.events.map((event) => ({
