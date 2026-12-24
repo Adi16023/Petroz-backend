@@ -1,7 +1,15 @@
+import { TENANT_PAGES } from "./flags.mjs";
+
 // Fintoz billing, read by the admin console: plans with their prices per term, subscriptions, invoices, payments and coupons.
 
 /** A tenant is named after its business, or after its owner when it has no business name (as in the tenant list). */
 const TENANT_NAME = `COALESCE(NULLIF(s.business_name, ''), (SELECT u.name FROM users u WHERE u.settings_id = s.id AND u.role::text IN ('owner', 'admin') ORDER BY u.created_at LIMIT 1), 'Unnamed tenant')`;
+
+/** The billing terms a product sells. A plan offers any of them, each with its own price. */
+export const TERMS = {
+  Petrozz: [["6 months", 6], ["1 year", 12], ["2 years", 24]],
+  Amigozz: [["Monthly", 1], ["Yearly", 12]],
+};
 
 const asNumber = (value) => Number(value ?? 0);
 
@@ -17,10 +25,93 @@ export function registerBilling(app, { pool, wrap, bad, requireSuper }) {
       `SELECT p.id, p.product, p.code, p.name, p.rank, p.attendance, p.active,
               COALESCE((SELECT json_agg(json_build_object('term', pp.term, 'months', pp.months, 'price', pp.price) ORDER BY pp.months)
                         FROM plan_prices pp WHERE pp.plan_id = p.id), '[]') AS prices,
-              (SELECT count(*)::int FROM subscriptions s WHERE s.plan_id = p.id AND s.status = 'active') AS tenants
+              (SELECT count(*)::int FROM subscriptions s WHERE s.plan_id = p.id AND s.status = 'active') AS tenants,
+              COALESCE((SELECT array_agg(f.page ORDER BY f.page) FROM page_flags f WHERE f.scope = 'plan' AND f.subject = p.id::text AND NOT f.enabled), '{}') AS hidden
        FROM plans p ORDER BY p.product, p.rank`,
     );
     res.json(rows.map((row) => ({ ...row, prices: row.prices.map((price) => ({ ...price, price: asNumber(price.price) })) })));
+  }));
+
+
+  /** Checks the pieces of a plan from the form: a name, prices for the terms it offers, and the pages it hides. */
+  function readPlan(body, product) {
+    const name = String(body?.name ?? "").trim().slice(0, 60);
+    if (!name) throw bad("Give the plan a name.");
+    const terms = new Map(TERMS[product]);
+    const prices = (Array.isArray(body?.prices) ? body.prices : []).filter((row) => row && row.price !== "" && row.price != null);
+    if (!prices.length) throw bad("Set a price for at least one billing term.");
+    for (const row of prices) {
+      if (!terms.has(row.term)) throw bad(`${row.term} is not a ${product} billing term.`);
+      if (!Number.isFinite(Number(row.price)) || Number(row.price) < 0) throw bad("Prices must be zero or more.");
+    }
+    const allowed = new Set(TENANT_PAGES[product].map((item) => item.page));
+    const hidden = (Array.isArray(body?.hiddenPages) ? body.hiddenPages : []).filter((page) => allowed.has(page));
+    return { name, prices: prices.map((row) => ({ term: row.term, months: terms.get(row.term), price: Number(row.price) })), hidden, active: body?.active !== false };
+  }
+
+  async function writePlan(client, planId, plan, product) {
+    await client.query("DELETE FROM plan_prices WHERE plan_id = $1 AND NOT (term = ANY($2::text[]))", [planId, plan.prices.map((row) => row.term)]);
+    for (const row of plan.prices) {
+      await client.query(
+        `INSERT INTO plan_prices (plan_id, term, months, price) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (plan_id, term) DO UPDATE SET price = EXCLUDED.price`,
+        [planId, row.term, row.months, row.price],
+      );
+    }
+    await client.query("DELETE FROM page_flags WHERE scope = 'plan' AND subject = $1", [planId]);
+    for (const page of plan.hidden) {
+      await client.query("INSERT INTO page_flags (scope, subject, page, enabled) VALUES ('plan', $1, $2, false)", [planId, page]);
+    }
+    const attendance = product === "Amigozz" || !plan.hidden.includes("/attendance");
+    await client.query("UPDATE plans SET name = $2, active = $3, attendance = $4 WHERE id = $1", [planId, plan.name, plan.active, attendance]);
+  }
+
+  async function inTransaction(run) {
+    const client = pool.connect ? await pool.connect() : pool;
+    try {
+      await client.query("BEGIN");
+      const result = await run(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release?.();
+    }
+  }
+
+  app.post("/api/admin/plans", wrap(async (req, res) => {
+    requireSuper(req.user);
+    const product = req.body?.product;
+    if (!TERMS[product]) throw bad("Pick Petrozz or Amigozz.");
+    const plan = readPlan(req.body, product);
+    const clash = await pool.query("SELECT 1 FROM plans WHERE product = $1 AND lower(name) = lower($2)", [product, plan.name]);
+    if (clash.rowCount) throw bad(`${product} already has a plan called ${plan.name}.`);
+    const id = await inTransaction(async (client) => {
+      const created = (await client.query(
+        `INSERT INTO plans (product, code, name, rank, attendance)
+         VALUES ($1, $2, $3, COALESCE((SELECT max(rank) FROM plans WHERE product = $1), 0) + 1, true) RETURNING id`,
+        [product, `${plan.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "plan"}-${Date.now().toString(36)}`, plan.name],
+      )).rows[0].id;
+      await writePlan(client, created, plan, product);
+      return created;
+    });
+    res.status(201).json({ id });
+  }));
+
+  app.patch("/api/admin/plans/:id", wrap(async (req, res) => {
+    requireSuper(req.user);
+    const existing = (await pool.query("SELECT id, product FROM plans WHERE id = $1", [req.params.id])).rows[0];
+    if (!existing) throw bad("Plan not found.", 404);
+    const plan = readPlan(req.body, existing.product);
+    const clash = await pool.query("SELECT 1 FROM plans WHERE product = $1 AND lower(name) = lower($2) AND id <> $3", [existing.product, plan.name, existing.id]);
+    if (clash.rowCount) throw bad(`${existing.product} already has a plan called ${plan.name}.`);
+    const used = (await pool.query("SELECT term FROM subscriptions WHERE plan_id = $1", [existing.id])).rows.map((row) => row.term);
+    const dropped = used.filter((term) => !plan.prices.some((row) => row.term === term));
+    if (dropped.length) throw bad(`A tenant is on the ${dropped[0]} term, so it needs a price. Move them first from Upgrade & downgrade.`);
+    await inTransaction((client) => writePlan(client, existing.id, plan, existing.product));
+    res.json({ ok: true });
   }));
 
   app.patch("/api/admin/plans/:id/prices/:term", wrap(async (req, res) => {

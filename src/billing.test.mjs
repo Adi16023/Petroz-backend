@@ -15,7 +15,9 @@ test("plans, FREE100, and existing tenants subscribed on Pro with a paid cash in
     // a Petrozz tenant with no business name is shown by its owner's name
     await db.exec(`INSERT INTO settings (business_name) VALUES (NULL); INSERT INTO users (settings_id, role, name) SELECT id, 'owner', 'Charan' FROM settings WHERE business_name IS NULL;`);
     const billing = readFileSync(new URL("../db/billing.sql", import.meta.url), "utf8");
+    const flagsSql = readFileSync(new URL("../db/flags.sql", import.meta.url), "utf8");
     await db.exec(billing);
+    await db.exec(flagsSql);
     await db.exec(billing); // running the migration again changes nothing
     const pool = { query: (sql, params) => db.query(sql, params) };
     const bad = (message, status = 400) => Object.assign(new Error(message), { status });
@@ -72,6 +74,29 @@ test("plans, FREE100, and existing tenants subscribed on Pro with a paid cash in
     assert.equal(after.changes.length, 1);
     assert.equal(after.changes[0].from_plan, "Pro");
     assert.equal((await get("/admin/subscriptions")).find((x) => x.tenant === "Madesh").amount, 0);
+
+    // Create a custom plan, edit it, and keep terms that tenants are on.
+    const send = async (method, path, body) => { const r = await fetch(`http://127.0.0.1:${server.address().port}/api${path}`, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) }); return { status: r.status, body: await r.json() }; };
+    assert.equal((await send("POST", "/admin/plans", { product: "Petrozz", name: "Pro", prices: [{ term: "1 year", price: 1 }] })).status, 400); // name taken
+    assert.equal((await send("POST", "/admin/plans", { product: "Petrozz", name: "Lite", prices: [{ term: "weekly", price: 1 }] })).status, 400);
+    assert.equal((await send("POST", "/admin/plans", { product: "Petrozz", name: "Lite", prices: [] })).status, 400);
+    const made = await send("POST", "/admin/plans", { product: "Petrozz", name: "Fuel only", prices: [{ term: "6 months", price: 3000 }, { term: "1 year", price: 5400 }], hiddenPages: ["/attendance", "/banking", "/nope"] });
+    assert.equal(made.status, 201);
+    let listed = (await get("/admin/plans")).find((p) => p.id === made.body.id);
+    assert.deepEqual(listed.prices.map((x) => x.term), ["6 months", "1 year"]);
+    assert.deepEqual(listed.hidden, ["/attendance", "/banking"]);
+    assert.equal(listed.attendance, false);
+    assert.equal(listed.rank, 3);
+    const edited = await send("PATCH", `/admin/plans/${made.body.id}`, { name: "Fuel desk", active: false, prices: [{ term: "1 year", price: 6000 }, { term: "2 years", price: 10000 }], hiddenPages: ["/banking"] });
+    assert.equal(edited.status, 200);
+    listed = (await get("/admin/plans")).find((p) => p.id === made.body.id);
+    assert.deepEqual([listed.name, listed.active, listed.attendance], ["Fuel desk", false, true]);
+    assert.deepEqual(listed.prices.map((x) => [x.term, x.price]), [["1 year", 6000], ["2 years", 10000]]);
+    assert.deepEqual(listed.hidden, ["/banking"]);
+    // Madesh is on Basic 6 months: dropping that term from Basic is refused
+    const basicPlan = (await get("/admin/plans")).find((p) => p.product === "Petrozz" && p.code === "basic");
+    assert.equal((await send("PATCH", `/admin/plans/${basicPlan.id}`, { name: "Basic", prices: [{ term: "1 year", price: 10800 }] })).status, 400);
+    assert.equal((await send("PATCH", `/admin/plans/${basicPlan.id}`, { name: "Basic", prices: [{ term: "6 months", price: 6500 }, { term: "1 year", price: 10800 }] })).status, 200);
 
     // The old spelling of the coupon is moved to FREE100 when the migration runs again.
     await db.exec(`INSERT INTO coupons (code, percent_off) VALUES ('Free100', 100); UPDATE subscriptions SET coupon_code = 'Free100'; UPDATE invoices SET coupon_code = 'Free100'; DELETE FROM coupons WHERE code = 'FREE100';`);
