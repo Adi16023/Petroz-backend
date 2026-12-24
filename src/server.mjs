@@ -17,6 +17,7 @@ import { registerOffers } from "./offers.mjs";
 import { registerBlog, registerPublicBlog } from "./blog.mjs";
 import { registerPublicVideoTutorials, registerVideoTutorials } from "./video-tutorials.mjs";
 import { registerPublicSeo, registerSeo } from "./seo.mjs";
+import { registerBilling } from "./billing.mjs";
 import { registerTeam } from "./team.mjs";
 import { registerAdminPlatform, startHealthRecorder } from "./admin-platform.mjs";
 import { registerPublicWhatsapp, registerWhatsapp } from "./whatsapp.mjs";
@@ -2270,6 +2271,7 @@ registerSeo(app, { pool, wrap, bad, requireSuper });
 ({ notes: whatsappNotes } = registerWhatsapp(app, { pool, wrap, bad, requireSuper }));
 registerAdminPlatform(app, { pool, wrap, bad, requireSuper });
 registerTeam(app, { pool, wrap, bad, requireSuper });
+registerBilling(app, { pool, wrap, bad, requireSuper });
 
 function ticketDto(row) {
   return {

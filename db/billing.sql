@@ -1,0 +1,121 @@
+-- Plans, what each costs for each term, coupons, and what each tenant (a settings row) is subscribed to, invoiced and has paid.
+CREATE TABLE IF NOT EXISTS plans (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  product text NOT NULL CHECK (product IN ('Petrozz', 'Amigozz')),
+  code text NOT NULL,
+  name text NOT NULL,
+  rank integer NOT NULL,
+  attendance boolean NOT NULL DEFAULT false,
+  active boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (product, code)
+);
+
+CREATE TABLE IF NOT EXISTS plan_prices (
+  plan_id uuid NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+  term text NOT NULL,
+  months integer NOT NULL,
+  price numeric(12, 2) NOT NULL CHECK (price >= 0),
+  PRIMARY KEY (plan_id, term)
+);
+
+CREATE TABLE IF NOT EXISTS coupons (
+  code text PRIMARY KEY,
+  percent_off numeric(5, 2) NOT NULL CHECK (percent_off > 0 AND percent_off <= 100),
+  active boolean NOT NULL DEFAULT true,
+  expires_on date,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  settings_id uuid NOT NULL UNIQUE REFERENCES settings (id) ON DELETE CASCADE,
+  plan_id uuid NOT NULL REFERENCES plans (id),
+  term text NOT NULL,
+  status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'cancelled', 'expired')),
+  amount numeric(12, 2) NOT NULL DEFAULT 0,
+  coupon_code text REFERENCES coupons (code),
+  started_on date NOT NULL DEFAULT current_date,
+  renews_on date NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE SEQUENCE IF NOT EXISTS invoice_number_seq;
+
+CREATE TABLE IF NOT EXISTS invoices (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  number text NOT NULL UNIQUE,
+  settings_id uuid NOT NULL REFERENCES settings (id) ON DELETE CASCADE,
+  subscription_id uuid REFERENCES subscriptions (id) ON DELETE SET NULL,
+  list_amount numeric(12, 2) NOT NULL,
+  discount numeric(12, 2) NOT NULL DEFAULT 0,
+  amount numeric(12, 2) NOT NULL,
+  coupon_code text REFERENCES coupons (code),
+  status text NOT NULL DEFAULT 'paid' CHECK (status IN ('due', 'paid', 'void')),
+  issued_on date NOT NULL DEFAULT current_date,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS payments (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  invoice_id uuid NOT NULL REFERENCES invoices (id) ON DELETE CASCADE,
+  settings_id uuid NOT NULL REFERENCES settings (id) ON DELETE CASCADE,
+  amount numeric(12, 2) NOT NULL,
+  method text NOT NULL DEFAULT 'cash',
+  status text NOT NULL DEFAULT 'paid' CHECK (status IN ('paid', 'refunded', 'partly_refunded', 'failed')),
+  refunded numeric(12, 2) NOT NULL DEFAULT 0,
+  paid_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Petrozz: Basic (no attendance) and Pro (with attendance), billed for 6 months, 1 year or 2 years.
+-- Amigozz: Basic, Pro and Max, billed monthly or yearly. Prices are starting figures; the Plans page shows them.
+INSERT INTO plans (product, code, name, rank, attendance) VALUES
+  ('Petrozz', 'basic', 'Basic', 1, false),
+  ('Petrozz', 'pro', 'Pro', 2, true),
+  ('Amigozz', 'basic', 'Basic', 1, false),
+  ('Amigozz', 'pro', 'Pro', 2, true),
+  ('Amigozz', 'max', 'Max', 3, true)
+ON CONFLICT (product, code) DO NOTHING;
+
+INSERT INTO plan_prices (plan_id, term, months, price)
+SELECT p.id, t.term, t.months, t.price
+FROM plans p
+JOIN (VALUES
+  ('Petrozz', 'basic', '6 months', 6, 6000), ('Petrozz', 'basic', '1 year', 12, 10800), ('Petrozz', 'basic', '2 years', 24, 19200),
+  ('Petrozz', 'pro', '6 months', 6, 9000), ('Petrozz', 'pro', '1 year', 12, 16200), ('Petrozz', 'pro', '2 years', 24, 28800),
+  ('Amigozz', 'basic', 'Monthly', 1, 499), ('Amigozz', 'basic', 'Yearly', 12, 4990),
+  ('Amigozz', 'pro', 'Monthly', 1, 999), ('Amigozz', 'pro', 'Yearly', 12, 9990),
+  ('Amigozz', 'max', 'Monthly', 1, 1999), ('Amigozz', 'max', 'Yearly', 12, 19990)
+) AS t (product, code, term, months, price) ON t.product = p.product AND t.code = p.code
+ON CONFLICT (plan_id, term) DO NOTHING;
+
+INSERT INTO coupons (code, percent_off) VALUES ('Free100', 100) ON CONFLICT (code) DO NOTHING;
+
+-- Every tenant that exists and has no subscription yet goes on its product's Pro plan (Petrozz: 1 year, Amigozz: yearly),
+-- invoiced at the list price, 100% off with Free100, and paid in cash.
+DO $$
+DECLARE
+  tenant record;
+  chosen record;
+  sub uuid;
+  inv uuid;
+BEGIN
+  FOR tenant IN
+    SELECT s.id, CASE WHEN s.tenant_kind = 'attendance_business' THEN 'Amigozz' ELSE 'Petrozz' END AS product
+    FROM settings s
+    WHERE NOT EXISTS (SELECT 1 FROM subscriptions x WHERE x.settings_id = s.id)
+    ORDER BY s.created_at
+  LOOP
+    SELECT p.id AS plan_id, pp.term, pp.months, pp.price INTO chosen
+    FROM plans p JOIN plan_prices pp ON pp.plan_id = p.id
+    WHERE p.product = tenant.product AND p.code = 'pro' AND pp.term = CASE WHEN tenant.product = 'Petrozz' THEN '1 year' ELSE 'Yearly' END;
+    CONTINUE WHEN chosen.plan_id IS NULL;
+    INSERT INTO subscriptions (settings_id, plan_id, term, amount, coupon_code, started_on, renews_on)
+    VALUES (tenant.id, chosen.plan_id, chosen.term, 0, 'Free100', current_date, (current_date + (chosen.months || ' months')::interval)::date)
+    RETURNING id INTO sub;
+    INSERT INTO invoices (number, settings_id, subscription_id, list_amount, discount, amount, coupon_code, status)
+    VALUES ('FTZ-' || to_char(current_date, 'YYYY') || '-' || lpad(nextval('invoice_number_seq')::text, 4, '0'), tenant.id, sub, chosen.price, chosen.price, 0, 'Free100', 'paid')
+    RETURNING id INTO inv;
+    INSERT INTO payments (invoice_id, settings_id, amount, method, status) VALUES (inv, tenant.id, 0, 'cash', 'paid');
+  END LOOP;
+END $$;
