@@ -22,6 +22,7 @@ const tenantRoles = fs.readFileSync(path.join(dir, "tenant-roles.sql"), "utf8");
 const seo = fs.readFileSync(path.join(dir, "seo.sql"), "utf8");
 const whatsapp = fs.readFileSync(path.join(dir, "whatsapp.sql"), "utf8");
 const adminPlatform = fs.readFileSync(path.join(dir, "admin-platform.sql"), "utf8");
+const team = fs.readFileSync(path.join(dir, "team.sql"), "utf8");
 const face = fs.readFileSync(path.join(dir, "face.sql"), "utf8");
 const people = fs.readFileSync(path.join(dir, "people.sql"), "utf8");
 const allowances = fs.readFileSync(path.join(dir, "allowances.sql"), "utf8");
@@ -67,6 +68,18 @@ async function ensureTenantRoles(client) {
   }
 }
 
+/** Fintoz's own staff sign in as these roles. They belong to no tenant (settings_id is empty). */
+async function ensureTeamRoles(client) {
+  const type = await client.query(`SELECT 1 FROM pg_type WHERE typname = 'user_role'`);
+  if (!type.rows.length) return;
+  const labels = (await client.query(
+    `SELECT e.enumlabel FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid WHERE t.typname = 'user_role'`,
+  )).rows.map((row) => row.enumlabel);
+  for (const label of ["team_sales", "team_support", "team_admin", "team_finance"]) {
+    if (!labels.includes(label)) await client.query(`ALTER TYPE user_role ADD VALUE '${label}'`);
+  }
+}
+
 export async function migrate() {
   const pool = new pg.Pool({
     connectionString: directUrl(process.env.DATABASE_URL),
@@ -77,6 +90,7 @@ export async function migrate() {
   try {
     await addSuperAdminRole(client);
     await ensureTenantRoles(client);
+    await ensureTeamRoles(client);
   } catch (error) {
     client.release();
     await pool.end();
@@ -101,6 +115,7 @@ export async function migrate() {
     await client.query(seo);
     await client.query(whatsapp);
     await client.query(adminPlatform);
+    await client.query(team);
     await client.query(face);
     await client.query(people);
     await client.query(allowances);

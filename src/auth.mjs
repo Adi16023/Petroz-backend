@@ -12,7 +12,14 @@ const LOGIN_ROLES = [
   "admin",
   "hr",
   "employee",
+  "team_sales",
+  "team_support",
+  "team_admin",
+  "team_finance",
 ];
+
+/** Fintoz staff roles: they sign in on the sandbox and work hosts and belong to no tenant. */
+export const TEAM_ROLES = ["team_sales", "team_support", "team_admin", "team_finance"];
 
 /** True when the request comes from the Petrozz or Amigozz mobile app, which sends "X-Client: mobile". */
 export function isMobileClient(req) {
@@ -89,6 +96,7 @@ export async function outletIdsFor(pool, user) {
     const { rows } = await pool.query(`SELECT id FROM outlets ORDER BY name`);
     return rows.map((row) => row.id);
   }
+  if (TEAM_ROLES.includes(user.role)) return [];
   if (user.role === "admin" || user.role === "hr") {
     if (!user.settings_id) return [];
     const { rows } = await pool.query(

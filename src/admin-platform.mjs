@@ -218,7 +218,7 @@ export function registerAdminPlatform(app, { pool, wrap, bad, requireSuper, env 
                  ELSE ARRAY[(SELECT o.name FROM outlets o WHERE o.id = u.outlet_id)]
                END AS outlets
         FROM users u
-        WHERE u.role::text <> 'super_admin'
+        WHERE u.role::text NOT IN ('super_admin', 'team_sales', 'team_support', 'team_admin', 'team_finance')
       )
       SELECT * FROM people
       WHERE ($1::text IS NULL OR name ILIKE $1 OR email ILIKE $1 OR phone ILIKE $1 OR array_to_string(outlets, ' ') ILIKE $1 OR role ILIKE $1)
