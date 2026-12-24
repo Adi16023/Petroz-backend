@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import express from "express";
 import { PGlite } from "@electric-sql/pglite";
-import { hiddenPagesFor, pageAccess, registerFlags, teamPagesFor } from "./flags.mjs";
+import { apiBlocked, blockedDeskKeys, clearPageCache, hiddenPagesFor, pageAccess, pageGuard, registerFlags, teamPagesFor } from "./flags.mjs";
 
 test("team pages and tenant pages are boolean flags with sensible defaults and inheritance", async () => {
   const db = new PGlite();
@@ -64,6 +64,58 @@ test("team pages and tenant pages are boolean flags with sensible defaults and i
     assert.deepEqual(await pageAccess(pool, { role: "team_support" }), { workPages: ["/work/tenants", "/work/support"] });
     assert.deepEqual(await pageAccess(pool, { role: "owner", settings_id: a }), { hiddenPages: ["/banking"] });
     assert.deepEqual(await pageAccess(pool, { role: "super_admin" }), {});
+
+    // The API follows the flags. A list closes only when every page that loads it is hidden.
+    assert.deepEqual(blockedDeskKeys(["/vendors"]), []); // purchases still loads vendors
+    assert.deepEqual(blockedDeskKeys(["/vendors", "/purchases"]), ["vendors"]);
+    assert.ok(blockedDeskKeys(["/banking", "/purchases"]).includes("banks"));
+    assert.equal(apiBlocked("/api/offers", ["/offers"]), true);
+    assert.equal(apiBlocked("/api/offers/123", ["/offers"]), true);
+    assert.equal(apiBlocked("/api/offers", []), false);
+    assert.equal(apiBlocked("/api/billing", ["/billing"]), false); // sales still uses billing
+    assert.equal(apiBlocked("/api/billing", ["/billing", "/sales"]), true);
+    assert.equal(apiBlocked("/api/products", ["/lube", "/billing"]), false); // products always open
+
+    const guarded = express();
+    guarded.use(express.json());
+    let who;
+    guarded.use("/api", (req, _res, next) => { req.user = who; next(); });
+    guarded.use("/api", pageGuard(pool));
+    guarded.get("/api/offers", (_req, res) => res.json([]));
+    guarded.get("/api/desk", (_req, res) => res.json({ keys: ["vendors", "parties"], vendors: [1], parties: [2], outlets: [3] }));
+    guarded.get("/api/admin/tenants", (_req, res) => res.json([]));
+    guarded.get("/api/admin/coupons", (_req, res) => res.json([]));
+    const gs = await new Promise((resolve) => { const x = guarded.listen(0, () => resolve(x)); });
+    const hit = async (path) => { const r = await fetch(`http://127.0.0.1:${gs.address().port}${path}`); return { status: r.status, body: await r.json() }; };
+    try {
+      who = { role: "owner", settings_id: a };
+      clearPageCache();
+      assert.equal((await hit("/api/offers")).status, 200);
+      await call("/admin/flags/tenant", "PUT", { scope: "tenant", subject: a, page: "/offers", enabled: false });
+      assert.equal((await hit("/api/offers")).status, 403);
+      assert.equal((await hit("/api/offers")).body.error, "This page is not part of your plan.");
+      who = { role: "owner", settings_id: b };
+      assert.equal((await hit("/api/offers")).status, 200); // another tenant is unaffected
+      who = { role: "owner", settings_id: a };
+      await call("/admin/flags/tenant", "PUT", { scope: "tenant", subject: a, page: "/vendors", enabled: false });
+      await call("/admin/flags/tenant", "PUT", { scope: "tenant", subject: a, page: "/purchases", enabled: false });
+      await call("/admin/flags/tenant", "PUT", { scope: "tenant", subject: a, page: "/compliance", enabled: false });
+      assert.deepEqual((await hit("/api/desk")).body, { keys: ["parties"], parties: [2], outlets: [3] });
+      who = { role: "super_admin" };
+      assert.equal((await hit("/api/offers")).status, 200);
+      // Fintoz team: the work page flag closes its API
+      who = { role: "team_sales" };
+      assert.equal((await hit("/api/admin/tenants")).status, 200);
+      assert.equal((await hit("/api/admin/coupons")).status, 403); // switched off earlier in this test
+      await call("/admin/flags/team", "PUT", { role: "team_sales", page: "/work/coupons", enabled: true });
+      assert.equal((await hit("/api/admin/coupons")).status, 200);
+      await call("/admin/flags/team", "PUT", { role: "team_sales", page: "/work/coupons", enabled: false });
+      assert.equal((await hit("/api/admin/coupons")).status, 403);
+      who = { role: "team_finance" };
+      assert.equal((await hit("/api/admin/tenants")).status, 403);
+    } finally {
+      gs.close();
+    }
   } finally {
     server?.close();
     await db.close();

@@ -69,6 +69,127 @@ export async function pageAccess(pool, user) {
   return {};
 }
 
+
+/* ---------------------------------------------------------------------------------------------
+ * Hiding a page also closes the APIs that only that page uses, so flags and the API go hand in hand.
+ * A shared resource (for example the vendors list, used by Vendors, Purchases and Compliance) closes only when every
+ * page that needs it is hidden. Shell data (outlets, dealer, shifts, notifications) and products stay open.
+ * ------------------------------------------------------------------------------------------- */
+
+/** The desk lists each Petrozz page loads (mirrors the app's desk-page-keys). */
+const PAGE_DESK_KEYS = {
+  "/dsr": ["documents", "readings", "products", "nozzles", "parties", "payments"],
+  "/my-shift": ["parties", "nozzles", "readings", "documents", "payments", "products", "attendance"],
+  "/shifts": ["parties", "nozzles", "readings", "documents", "payments", "products", "attendance"],
+  "/cash": ["documents", "capital"],
+  "/banking": ["documents", "banks", "capital"],
+  "/billing": ["products", "payments"],
+  "/sales": ["documents", "parties", "payments"],
+  "/credit": ["parties", "documents", "tempCredit"],
+  "/ledger": ["parties", "documents"],
+  "/purchases": ["documents", "vendors", "products", "banks", "tanks"],
+  "/lube": ["products", "documents"],
+  "/dip": ["tanks", "readings"],
+  "/stock-variation": ["tanks", "nozzles", "readings", "documents", "products"],
+  "/expenses": ["documents", "parties"],
+  "/vendors": ["vendors"],
+  "/staff": ["parties", "attendance", "documents", "activity"],
+  "/attendance": ["parties", "attendance", "queries", "documents", "activity"],
+  "/capital": ["capital", "documents", "parties", "tempCredit", "tanks", "nozzles", "products", "readings"],
+  "/audit": ["activity", "parties"],
+};
+const ALL_DESK_KEYS = ["outlets", "dealer", "parties", "products", "tanks", "nozzles", "shifts", "readings", "documents", "attendance", "activity", "notifications", "payments", "banks", "vendors", "tempCredit", "queries", "capital"];
+// Exports reads whatever lists the tenant can see; it does not keep a hidden page's list open.
+const OPEN_KEYS = new Set(["outlets", "dealer", "shifts", "notifications", "products"]);
+
+/** REST areas and the desk list they serve. */
+const REST_KEY = [["/api/vendors", "vendors"], ["/api/bank-accounts", "banks"], ["/api/capital", "capital"], ["/api/temp-credit-customers", "tempCredit"], ["/api/queries", "queries"], ["/api/attendance", "attendance"], ["/api/payment-methods", "payments"], ["/api/readings", "readings"], ["/api/activity", "activity"]];
+/** REST areas that belong to particular pages. */
+const REST_PAGES = [
+  ["/api/offers", ["/offers"]], ["/api/contacts", ["/contacts"]], ["/api/billing", ["/billing", "/sales"]],
+  ["/api/expense-categories", ["/expenses", "/shifts", "/my-shift"]], ["/api/stock-audits", ["/stock-variation"]], ["/api/payroll", ["payroll"]],
+];
+/** Work pages and the admin APIs behind them. */
+const TEAM_API = [
+  ["/api/admin/tenants", "/work/tenants"], ["/api/admin/subscriptions", "/work/subscriptions"],
+  ["/api/admin/coupons", "/work/coupons"], ["/api/support-tickets", "/work/support"],
+];
+
+/** Desk lists closed because every page that loads them is hidden. */
+export function blockedDeskKeys(hidden) {
+  const gone = new Set(hidden);
+  return ALL_DESK_KEYS.filter((key) => {
+    if (OPEN_KEYS.has(key)) return false;
+    const users = Object.entries(PAGE_DESK_KEYS).filter(([, keys]) => keys.includes(key)).map(([page]) => page);
+    return users.length > 0 && users.every((page) => gone.has(page));
+  });
+}
+
+/** True when this API path belongs only to hidden pages. */
+export function apiBlocked(path, hidden) {
+  const gone = new Set(hidden);
+  const at = (prefix) => path === prefix || path.startsWith(`${prefix}/`);
+  const keys = new Set(blockedDeskKeys(hidden));
+  if (REST_KEY.some(([prefix, key]) => at(prefix) && keys.has(key))) return true;
+  return REST_PAGES.some(([prefix, pages]) => at(prefix) && pages.every((page) => gone.has(page)));
+}
+
+const cache = new Map();
+const TTL_MS = 10_000;
+/** Call after any change to a flag or a subscription so the guard sees it at once. */
+export function clearPageCache() {
+  cache.clear();
+}
+
+async function cached(key, load) {
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < TTL_MS) return hit.value;
+  const value = await load();
+  cache.set(key, { at: Date.now(), value });
+  return value;
+}
+
+/** Express middleware, after sign-in: refuses calls to hidden pages' APIs and trims hidden lists from the desk bundle. */
+export function pageGuard(pool) {
+  return async (req, res, next) => {
+    try {
+      const user = req.user;
+      if (!user || user.role === "super_admin") return next();
+      const path = req.originalUrl.split("?")[0].replace(/\/$/, "");
+      if (String(user.role).startsWith("team_")) {
+        const rule = TEAM_API.find(([prefix]) => path === prefix || path.startsWith(`${prefix}/`));
+        if (!rule) return next();
+        const pages = await cached(`team:${user.role}`, () => teamPagesFor(pool, user.role));
+        if (pages.includes(rule[1])) return next();
+        return res.status(403).json({ error: "This page is not switched on for your role." });
+      }
+      if (!user.settings_id) return next();
+      const hidden = await cached(`tenant:${user.settings_id}`, () => hiddenPagesFor(pool, user.settings_id));
+      if (!hidden.length) return next();
+      if (path === "/api/desk") {
+        const blocked = blockedDeskKeys(hidden);
+        if (blocked.length) {
+          const json = res.json.bind(res);
+          res.json = (body) => {
+            if (body && typeof body === "object" && !Array.isArray(body)) {
+              const trimmed = { ...body };
+              for (const key of blocked) delete trimmed[key];
+              if (Array.isArray(trimmed.keys)) trimmed.keys = trimmed.keys.filter((key) => !blocked.includes(key));
+              return json(trimmed);
+            }
+            return json(body);
+          };
+        }
+        return next();
+      }
+      if (apiBlocked(path, hidden)) return res.status(403).json({ error: "This page is not part of your plan." });
+      return next();
+    } catch (error) {
+      return next(error);
+    }
+  };
+}
+
 export function registerFlags(app, { pool, wrap, bad, requireSuper }) {
   app.get("/api/admin/flags/team", wrap(async (req, res) => {
     requireSuper(req.user);
@@ -92,6 +213,7 @@ export function registerFlags(app, { pool, wrap, bad, requireSuper }) {
        ON CONFLICT (scope, subject, page) DO UPDATE SET enabled = EXCLUDED.enabled, updated_by = EXCLUDED.updated_by, updated_at = now()`,
       [role, page, enabled, req.user.id],
     );
+    clearPageCache();
     res.json({ ok: true });
   }));
 
@@ -131,6 +253,7 @@ export function registerFlags(app, { pool, wrap, bad, requireSuper }) {
         [scope, subject, page, enabled, req.user.id],
       );
     }
+    clearPageCache();
     res.json({ ok: true });
   }));
 }

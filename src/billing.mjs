@@ -1,4 +1,4 @@
-import { TENANT_PAGES } from "./flags.mjs";
+import { clearPageCache, TENANT_PAGES } from "./flags.mjs";
 
 // Fintoz billing, read by the admin console: plans with their prices per term, subscriptions, invoices, payments and coupons.
 
@@ -97,6 +97,7 @@ export function registerBilling(app, { pool, wrap, bad, requireSuper }) {
       await writePlan(client, created, plan, product);
       return created;
     });
+    clearPageCache();
     res.status(201).json({ id });
   }));
 
@@ -111,6 +112,7 @@ export function registerBilling(app, { pool, wrap, bad, requireSuper }) {
     const dropped = used.filter((term) => !plan.prices.some((row) => row.term === term));
     if (dropped.length) throw bad(`A tenant is on the ${dropped[0]} term, so it needs a price. Move them first from Upgrade & downgrade.`);
     await inTransaction((client) => writePlan(client, existing.id, plan, existing.product));
+    clearPageCache();
     res.json({ ok: true });
   }));
 
@@ -228,6 +230,7 @@ export function registerBilling(app, { pool, wrap, bad, requireSuper }) {
       "INSERT INTO plan_changes (settings_id, from_plan_id, from_term, to_plan_id, to_term, direction, changed_by) VALUES ($1, $2, $3, $4, $5, $6, $7)",
       [settingsId, current?.plan_id ?? null, current?.term ?? null, target.id, term, direction, req.user.id ?? null],
     );
+    clearPageCache();
     res.json({ ok: true, direction });
   }));
 }

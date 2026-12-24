@@ -18,7 +18,7 @@ import { registerBlog, registerPublicBlog } from "./blog.mjs";
 import { registerPublicVideoTutorials, registerVideoTutorials } from "./video-tutorials.mjs";
 import { registerPublicSeo, registerSeo } from "./seo.mjs";
 import { registerBilling } from "./billing.mjs";
-import { pageAccess, registerFlags } from "./flags.mjs";
+import { pageAccess, pageGuard, registerFlags } from "./flags.mjs";
 import { registerTeam } from "./team.mjs";
 import { registerAdminPlatform, startHealthRecorder } from "./admin-platform.mjs";
 import { registerPublicWhatsapp, registerWhatsapp } from "./whatsapp.mjs";
@@ -256,6 +256,7 @@ registerPublicVideoTutorials(app, { pool, wrap, bad });
 registerPublicSeo(app, { pool, wrap });
 registerPublicWhatsapp(app, { pool, wrap });
 app.use("/api", auth);
+app.use("/api", pageGuard(pool));
 
 app.get("/api/me", wrap(async (req, res) => {
   const outletIds = await outletIdsFor(pool, req.user);
