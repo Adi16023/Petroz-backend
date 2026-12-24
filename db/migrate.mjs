@@ -21,6 +21,7 @@ const geofence = fs.readFileSync(path.join(dir, "geofence.sql"), "utf8");
 const tenantRoles = fs.readFileSync(path.join(dir, "tenant-roles.sql"), "utf8");
 const seo = fs.readFileSync(path.join(dir, "seo.sql"), "utf8");
 const whatsapp = fs.readFileSync(path.join(dir, "whatsapp.sql"), "utf8");
+const adminPlatform = fs.readFileSync(path.join(dir, "admin-platform.sql"), "utf8");
 const face = fs.readFileSync(path.join(dir, "face.sql"), "utf8");
 const people = fs.readFileSync(path.join(dir, "people.sql"), "utf8");
 
@@ -98,6 +99,7 @@ export async function migrate() {
     await client.query(tenantRoles);
     await client.query(seo);
     await client.query(whatsapp);
+    await client.query(adminPlatform);
     await client.query(face);
     await client.query(people);
     await client.query("COMMIT");

@@ -17,6 +17,7 @@ import { registerOffers } from "./offers.mjs";
 import { registerBlog, registerPublicBlog } from "./blog.mjs";
 import { registerPublicVideoTutorials, registerVideoTutorials } from "./video-tutorials.mjs";
 import { registerPublicSeo, registerSeo } from "./seo.mjs";
+import { registerAdminPlatform, startHealthRecorder } from "./admin-platform.mjs";
 import { registerPublicWhatsapp, registerWhatsapp } from "./whatsapp.mjs";
 import { registerStockAudits } from "./stock-audits.mjs";
 import { withDocumentCashiers } from "./shift-cashiers.mjs";
@@ -2266,6 +2267,7 @@ registerBlog(app, { pool, wrap, bad, requireSuper });
 registerVideoTutorials(app, { pool, wrap, bad, requireSuper });
 registerSeo(app, { pool, wrap, bad, requireSuper });
 ({ notes: whatsappNotes } = registerWhatsapp(app, { pool, wrap, bad, requireSuper }));
+registerAdminPlatform(app, { pool, wrap, bad, requireSuper });
 
 function ticketDto(row) {
   return {
@@ -2394,4 +2396,5 @@ registerDeskBundle(app, {
 });
 app.listen(port, () => {
   console.log(`Petroz API listening on ${port}`);
+  startHealthRecorder({ pool });
 });
