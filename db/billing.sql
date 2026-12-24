@@ -67,6 +67,23 @@ CREATE TABLE IF NOT EXISTS payments (
   paid_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- Expiry. A subscription stops (the tenant goes inactive) on expires_on: the term end plus the plan's free days,
+-- or the end of the month for a plan that ends at month end, or the trial length for a trial.
+ALTER TABLE plans ADD COLUMN IF NOT EXISTS trial_days integer CHECK (trial_days IS NULL OR trial_days > 0);
+ALTER TABLE plan_prices ADD COLUMN IF NOT EXISTS grace_days integer CHECK (grace_days IS NULL OR grace_days >= 0);
+ALTER TABLE plan_prices ADD COLUMN IF NOT EXISTS month_end boolean NOT NULL DEFAULT false;
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS expires_on date;
+
+-- The first day a tenant is inactive. A trial of 7 days started on day 1 is inactive from day 8.
+CREATE OR REPLACE FUNCTION plan_expiry(start date, months integer, grace integer, month_end boolean, trial_days integer)
+RETURNS date LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE
+    WHEN trial_days IS NOT NULL THEN start + trial_days
+    WHEN month_end THEN (date_trunc('month', start + (months || ' months')::interval) + interval '1 month')::date
+    ELSE (start + (months || ' months')::interval)::date + COALESCE(grace, 0)
+  END
+$$;
+
 -- Petrozz: Basic (no attendance) and Pro (with attendance), billed for 6 months, 1 year or 2 years.
 -- Amigozz: Basic, Pro and Max, billed monthly or yearly. Prices are starting figures; the Plans page shows them.
 INSERT INTO plans (product, code, name, rank, attendance) VALUES
@@ -88,6 +105,22 @@ JOIN (VALUES
   ('Amigozz', 'max', 'Monthly', 1, 1999), ('Amigozz', 'max', 'Yearly', 12, 19990)
 ) AS t (product, code, term, months, price) ON t.product = p.product AND t.code = p.code
 ON CONFLICT (plan_id, term) DO NOTHING;
+
+INSERT INTO plans (product, code, name, rank, attendance, trial_days) VALUES
+  ('Petrozz', 'trial', 'Trial', 0, true, 7),
+  ('Amigozz', 'trial', 'Trial', 0, true, 7)
+ON CONFLICT (product, code) DO NOTHING;
+
+INSERT INTO plan_prices (plan_id, term, months, price, grace_days)
+SELECT id, 'Trial', 0, 0, 0 FROM plans WHERE code = 'trial'
+ON CONFLICT (plan_id, term) DO NOTHING;
+
+-- Free days after the paid term, once, for prices nobody has configured yet: 6 months +15, 1 year +30, 2 years +60,
+-- Yearly +30, and Monthly ends at the end of the month.
+UPDATE plan_prices SET
+  grace_days = CASE term WHEN '6 months' THEN 15 WHEN '1 year' THEN 30 WHEN '2 years' THEN 60 WHEN 'Yearly' THEN 30 ELSE 0 END,
+  month_end = (term = 'Monthly')
+WHERE grace_days IS NULL;
 
 CREATE TABLE IF NOT EXISTS plan_changes (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -122,12 +155,12 @@ BEGIN
     WHERE NOT EXISTS (SELECT 1 FROM subscriptions x WHERE x.settings_id = s.id)
     ORDER BY s.created_at
   LOOP
-    SELECT p.id AS plan_id, pp.term, pp.months, pp.price INTO chosen
+    SELECT p.id AS plan_id, pp.term, pp.months, pp.price, pp.grace_days, pp.month_end INTO chosen
     FROM plans p JOIN plan_prices pp ON pp.plan_id = p.id
     WHERE p.product = tenant.product AND p.code = 'pro' AND pp.term = CASE WHEN tenant.product = 'Petrozz' THEN '1 year' ELSE 'Yearly' END;
     CONTINUE WHEN chosen.plan_id IS NULL;
-    INSERT INTO subscriptions (settings_id, plan_id, term, amount, coupon_code, started_on, renews_on)
-    VALUES (tenant.id, chosen.plan_id, chosen.term, 0, 'FREE100', current_date, (current_date + (chosen.months || ' months')::interval)::date)
+    INSERT INTO subscriptions (settings_id, plan_id, term, amount, coupon_code, started_on, renews_on, expires_on)
+    VALUES (tenant.id, chosen.plan_id, chosen.term, 0, 'FREE100', current_date, (current_date + (chosen.months || ' months')::interval)::date, plan_expiry(current_date, chosen.months, chosen.grace_days, chosen.month_end, NULL))
     RETURNING id INTO sub;
     INSERT INTO invoices (number, settings_id, subscription_id, list_amount, discount, amount, coupon_code, status)
     VALUES ('FTZ-' || to_char(current_date, 'YYYY') || '-' || lpad(nextval('invoice_number_seq')::text, 4, '0'), tenant.id, sub, chosen.price, chosen.price, 0, 'FREE100', 'paid')
@@ -135,3 +168,8 @@ BEGIN
     INSERT INTO payments (invoice_id, settings_id, amount, method, status) VALUES (inv, tenant.id, 0, 'cash', 'paid');
   END LOOP;
 END $$;
+
+-- Subscriptions made before expiry existed get theirs from their plan's settings.
+UPDATE subscriptions sub SET expires_on = plan_expiry(sub.started_on, pp.months, pp.grace_days, pp.month_end, p.trial_days)
+FROM plans p, plan_prices pp
+WHERE sub.expires_on IS NULL AND p.id = sub.plan_id AND pp.plan_id = sub.plan_id AND pp.term = sub.term;

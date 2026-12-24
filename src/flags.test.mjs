@@ -57,7 +57,7 @@ test("team pages and tenant pages are boolean flags with sensible defaults and i
     await call("/admin/flags/tenant", "PUT", { scope: "tenant", subject: b, page: "/banking", enabled: null });
     assert.deepEqual((await hiddenPagesFor(pool, b)).sort(), ["/banking", "/cash"]);
     const overview = (await call("/admin/flags/tenant")).body;
-    assert.equal(overview.plans.length, 5);
+    assert.equal(overview.plans.length, 7);
     assert.equal(overview.tenants.length, 2);
     assert.equal((await call("/admin/flags/tenant", "PUT", { scope: "plan", subject: pro, page: "/dashboard", enabled: false })).status, 400);
 

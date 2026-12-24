@@ -150,7 +150,7 @@ async function cached(key, load) {
 }
 
 /** Express middleware, after sign-in: refuses calls to hidden pages' APIs and trims hidden lists from the desk bundle. */
-export function pageGuard(pool) {
+export function pageGuard(pool, { planExpired, expiredMessage } = {}) {
   return async (req, res, next) => {
     try {
       const user = req.user;
@@ -164,6 +164,10 @@ export function pageGuard(pool) {
         return res.status(403).json({ error: "This page is not switched on for your role." });
       }
       if (!user.settings_id) return next();
+      // A tenant whose plan has run out is inactive: signed out, and its APIs refuse.
+      if (planExpired && await cached(`expired:${user.settings_id}`, () => planExpired(pool, user.settings_id))) {
+        return res.status(401).json({ error: expiredMessage ?? "Your plan has expired." });
+      }
       const hidden = await cached(`tenant:${user.settings_id}`, () => hiddenPagesFor(pool, user.settings_id));
       if (!hidden.length) return next();
       if (path === "/api/desk") {

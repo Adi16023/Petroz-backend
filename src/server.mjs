@@ -17,7 +17,7 @@ import { registerOffers } from "./offers.mjs";
 import { registerBlog, registerPublicBlog } from "./blog.mjs";
 import { registerPublicVideoTutorials, registerVideoTutorials } from "./video-tutorials.mjs";
 import { registerPublicSeo, registerSeo } from "./seo.mjs";
-import { registerBilling } from "./billing.mjs";
+import { expireSubscriptions, PLAN_EXPIRED_MESSAGE, planExpired, registerBilling, startTrial } from "./billing.mjs";
 import { pageAccess, pageGuard, registerFlags } from "./flags.mjs";
 import { registerTeam } from "./team.mjs";
 import { registerAdminPlatform, startHealthRecorder } from "./admin-platform.mjs";
@@ -241,6 +241,7 @@ const auth = requireAuth(pool);
 
 app.post("/api/login", wrap(async (req, res) => {
   const user = await login(pool, req.body?.phone, req.body?.password);
+  if (user.settings_id && await planExpired(pool, user.settings_id)) throw bad(PLAN_EXPIRED_MESSAGE, 403);
   const outletIds = await outletIdsFor(pool, user);
   const business = await loadBusinessSettings(pool, user.settings_id);
   res.json({
@@ -256,7 +257,7 @@ registerPublicVideoTutorials(app, { pool, wrap, bad });
 registerPublicSeo(app, { pool, wrap });
 registerPublicWhatsapp(app, { pool, wrap });
 app.use("/api", auth);
-app.use("/api", pageGuard(pool));
+app.use("/api", pageGuard(pool, { planExpired, expiredMessage: PLAN_EXPIRED_MESSAGE }));
 
 app.get("/api/me", wrap(async (req, res) => {
   const outletIds = await outletIdsFor(pool, req.user);
@@ -836,6 +837,7 @@ app.post("/api/dealers", wrap(async (req, res) => {
       `INSERT INTO settings (auto_approve_below, variance_alert) VALUES (500, 200) RETURNING id`,
     );
     const settingsId = settings.rows[0].id;
+    await startTrial(client, settingsId, "Petrozz");
     const outlet = await client.query(
       `INSERT INTO outlets (settings_id, name, code) VALUES ($1, $2, $3) RETURNING id`,
       [settingsId, name, code],
@@ -1051,6 +1053,7 @@ app.post("/api/admin/users", wrap(async (req, res) => {
         [business.businessType, business.businessName, business.officeAddress],
       );
       const settingsId = settings.rows[0].id;
+      await startTrial(client, settingsId, "Amigozz");
       const codeBase = business.businessName.replace(/[^a-z0-9]/gi, "").toUpperCase().slice(0, 8) || "BIZ";
       const code = `${codeBase}`.slice(0, 12);
       const outlet = await client.query(
@@ -2409,4 +2412,8 @@ registerDeskBundle(app, {
 app.listen(port, () => {
   console.log(`Petroz API listening on ${port}`);
   startHealthRecorder({ pool });
+  // Plans that have run out are marked expired now and every hour (requests are also checked live).
+  const sweep = () => expireSubscriptions(pool).catch((error) => console.error("Plan expiry sweep failed", error));
+  void sweep();
+  setInterval(sweep, 60 * 60 * 1000).unref();
 });

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import express from "express";
 import { PGlite } from "@electric-sql/pglite";
-import { registerBilling } from "./billing.mjs";
+import { expireSubscriptions, planExpired, registerBilling, startTrial } from "./billing.mjs";
 
 test("plans, FREE100, and existing tenants subscribed on Pro with a paid cash invoice", async () => {
   const db = new PGlite();
@@ -32,8 +32,8 @@ test("plans, FREE100, and existing tenants subscribed on Pro with a paid cash in
     const get = async (path) => (await fetch(`http://127.0.0.1:${server.address().port}/api${path}`)).json();
 
     const plans = await get("/admin/plans");
-    assert.deepEqual(plans.filter((p) => p.product === "Petrozz").map((p) => p.name), ["Basic", "Pro"]);
-    assert.deepEqual(plans.filter((p) => p.product === "Amigozz").map((p) => p.name), ["Basic", "Pro", "Max"]);
+    assert.deepEqual(plans.filter((p) => p.product === "Petrozz").map((p) => p.name), ["Trial", "Basic", "Pro"]);
+    assert.deepEqual(plans.filter((p) => p.product === "Amigozz").map((p) => p.name), ["Trial", "Basic", "Pro", "Max"]);
     assert.deepEqual(plans.find((p) => p.product === "Petrozz" && p.code === "pro").prices.map((p) => p.term), ["6 months", "1 year", "2 years"]);
     assert.deepEqual(plans.find((p) => p.product === "Amigozz" && p.code === "max").prices.map((p) => p.term), ["Monthly", "Yearly"]);
     assert.equal(plans.find((p) => p.product === "Petrozz" && p.code === "basic").attendance, false);
@@ -97,6 +97,47 @@ test("plans, FREE100, and existing tenants subscribed on Pro with a paid cash in
     const basicPlan = (await get("/admin/plans")).find((p) => p.product === "Petrozz" && p.code === "basic");
     assert.equal((await send("PATCH", `/admin/plans/${basicPlan.id}`, { name: "Basic", prices: [{ term: "1 year", price: 10800 }] })).status, 400);
     assert.equal((await send("PATCH", `/admin/plans/${basicPlan.id}`, { name: "Basic", prices: [{ term: "6 months", price: 6500 }, { term: "1 year", price: 10800 }] })).status, 200);
+
+    // Expiry: yearly gets 30 free days, 2 years 60, monthly ends at month end, and the days are configurable per plan.
+    const sql = async (query, params) => (await db.query(query, params)).rows;
+    const exp = async (start, months, grace, monthEnd, trial) => (await sql("SELECT to_char(plan_expiry($1::date, $2, $3, $4, $5), 'YYYY-MM-DD') AS d", [start, months, grace, monthEnd, trial]))[0].d;
+    assert.equal(await exp("2026-01-15", 12, 30, false, null), "2027-02-14");
+    assert.equal(await exp("2026-01-15", 24, 60, false, null), "2028-03-15");
+    assert.equal(await exp("2026-01-10", 1, 0, true, null), "2026-03-01"); // term ends 10 Feb, tenant stays active to the end of February
+    assert.equal(await exp("2026-01-01", 0, 0, false, 7), "2026-01-08"); // trial: inactive from the 8th day
+    const defaults = await sql(`SELECT pp.term, pp.grace_days, pp.month_end FROM plan_prices pp JOIN plans p ON p.id = pp.plan_id WHERE p.code = 'pro' ORDER BY p.product, pp.months`);
+    assert.deepEqual(defaults.map((x) => [x.term, x.grace_days, x.month_end]), [["Monthly", 0, true], ["Yearly", 30, false], ["6 months", 15, false], ["1 year", 30, false], ["2 years", 60, false]]);
+    const subsNow = await get("/admin/subscriptions");
+    assert.ok(subsNow.every((x) => x.expires_on));
+    const custom = await send("POST", "/admin/plans", { product: "Amigozz", name: "Team", prices: [{ term: "Yearly", price: 9000, graceDays: 90 }, { term: "Monthly", price: 900, monthEnd: true }] });
+    assert.equal(custom.status, 201);
+    const teamPlan = (await get("/admin/plans")).find((p) => p.id === custom.body.id);
+    assert.deepEqual(teamPlan.prices.map((x) => [x.term, x.grace_days, x.month_end]), [["Monthly", 0, true], ["Yearly", 90, false]]);
+    assert.equal((await send("POST", "/admin/plans", { product: "Amigozz", name: "Bad", prices: [{ term: "Yearly", price: 1, graceDays: -1 }] })).status, 400);
+    const trialPlan = (await get("/admin/plans")).find((p) => p.product === "Petrozz" && p.trial_days);
+    assert.equal(trialPlan.trial_days, 7);
+    assert.equal((await send("PATCH", `/admin/plans/${trialPlan.id}`, { name: "Trial", trialDays: 14 })).status, 200);
+    assert.equal((await get("/admin/plans")).find((p) => p.id === trialPlan.id).trial_days, 14);
+    assert.equal((await send("PATCH", `/admin/plans/${trialPlan.id}`, { name: "Trial", trialDays: 7 })).status, 200);
+
+    // A new tenant starts on a 7 day trial; on the 8th day it is expired and inactive, and a plan change brings it back.
+    const fresh = (await sql("INSERT INTO settings (business_name) VALUES ('Newbie') RETURNING id"))[0].id;
+    await startTrial(db, fresh, "Petrozz");
+    await startTrial(db, fresh, "Petrozz"); // twice changes nothing
+    let row = (await sql("SELECT status, to_char(expires_on, 'YYYY-MM-DD') AS e, (expires_on - started_on) AS days FROM subscriptions WHERE settings_id = $1", [fresh]))[0];
+    assert.deepEqual([row.status, row.days], ["active", 7]);
+    assert.equal(await planExpired(pool, fresh), false);
+    await sql("UPDATE subscriptions SET started_on = current_date - 7, expires_on = current_date WHERE settings_id = $1", [fresh]);
+    assert.equal(await planExpired(pool, fresh), true); // day 8
+    assert.equal((await get("/admin/subscriptions")).find((x) => x.tenant === "Newbie").status, "expired");
+    assert.equal(await expireSubscriptions(pool), 1);
+    assert.equal((await sql("SELECT status FROM subscriptions WHERE settings_id = $1", [fresh]))[0].status, "expired");
+    const basicId = (await get("/admin/plans")).find((p) => p.product === "Petrozz" && p.code === "basic").id;
+    assert.equal((await send("POST", "/admin/upgrades", { settingsId: fresh, planId: basicId, term: "1 year" })).status, 200);
+    assert.equal(await planExpired(pool, fresh), false);
+    row = (await sql("SELECT status, (expires_on - renews_on) AS grace FROM subscriptions WHERE settings_id = $1", [fresh]))[0];
+    assert.deepEqual([row.status, row.grace], ["active", 30]);
+    await sql("DELETE FROM settings WHERE id = $1", [fresh]);
 
     // The old spelling of the coupon is moved to FREE100 when the migration runs again.
     await db.exec(`INSERT INTO coupons (code, percent_off) VALUES ('Free100', 100); UPDATE subscriptions SET coupon_code = 'Free100'; UPDATE invoices SET coupon_code = 'Free100'; DELETE FROM coupons WHERE code = 'FREE100';`);

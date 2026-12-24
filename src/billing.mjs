@@ -22,8 +22,8 @@ export function registerBilling(app, { pool, wrap, bad, requireSuper }) {
   app.get("/api/admin/plans", wrap(async (req, res) => {
     canRead(req.user);
     const { rows } = await pool.query(
-      `SELECT p.id, p.product, p.code, p.name, p.rank, p.attendance, p.active,
-              COALESCE((SELECT json_agg(json_build_object('term', pp.term, 'months', pp.months, 'price', pp.price) ORDER BY pp.months)
+      `SELECT p.id, p.product, p.code, p.name, p.rank, p.attendance, p.active, p.trial_days,
+              COALESCE((SELECT json_agg(json_build_object('term', pp.term, 'months', pp.months, 'price', pp.price, 'grace_days', pp.grace_days, 'month_end', pp.month_end) ORDER BY pp.months)
                         FROM plan_prices pp WHERE pp.plan_id = p.id), '[]') AS prices,
               (SELECT count(*)::int FROM subscriptions s WHERE s.plan_id = p.id AND s.status = 'active') AS tenants,
               COALESCE((SELECT array_agg(f.page ORDER BY f.page) FROM page_flags f WHERE f.scope = 'plan' AND f.subject = p.id::text AND NOT f.enabled), '{}') AS hidden
@@ -33,29 +33,42 @@ export function registerBilling(app, { pool, wrap, bad, requireSuper }) {
   }));
 
 
-  /** Checks the pieces of a plan from the form: a name, prices for the terms it offers, and the pages it hides. */
-  function readPlan(body, product) {
+  /** Checks the pieces of a plan from the form: a name, prices and expiry for the terms it offers, and the pages it hides. */
+  function readPlan(body, product, trial = false) {
     const name = String(body?.name ?? "").trim().slice(0, 60);
     if (!name) throw bad("Give the plan a name.");
+    const allowed = new Set(TENANT_PAGES[product].map((item) => item.page));
+    const hidden = (Array.isArray(body?.hiddenPages) ? body.hiddenPages : []).filter((page) => allowed.has(page));
+    if (trial) {
+      const days = Math.floor(Number(body?.trialDays));
+      if (!Number.isFinite(days) || days < 1 || days > 90) throw bad("A trial runs for 1 to 90 days.");
+      return { name, trialDays: days, prices: [], hidden, active: body?.active !== false };
+    }
     const terms = new Map(TERMS[product]);
     const prices = (Array.isArray(body?.prices) ? body.prices : []).filter((row) => row && row.price !== "" && row.price != null);
     if (!prices.length) throw bad("Set a price for at least one billing term.");
     for (const row of prices) {
       if (!terms.has(row.term)) throw bad(`${row.term} is not a ${product} billing term.`);
       if (!Number.isFinite(Number(row.price)) || Number(row.price) < 0) throw bad("Prices must be zero or more.");
+      const grace = row.graceDays === "" || row.graceDays == null ? 0 : Number(row.graceDays);
+      if (!Number.isInteger(grace) || grace < 0 || grace > 365) throw bad("Free days after the term must be a whole number from 0 to 365.");
     }
-    const allowed = new Set(TENANT_PAGES[product].map((item) => item.page));
-    const hidden = (Array.isArray(body?.hiddenPages) ? body.hiddenPages : []).filter((page) => allowed.has(page));
-    return { name, prices: prices.map((row) => ({ term: row.term, months: terms.get(row.term), price: Number(row.price) })), hidden, active: body?.active !== false };
+    return {
+      name, hidden, active: body?.active !== false, trialDays: null,
+      prices: prices.map((row) => ({ term: row.term, months: terms.get(row.term), price: Number(row.price), grace: row.graceDays === "" || row.graceDays == null ? null : Number(row.graceDays), monthEnd: typeof row.monthEnd === "boolean" ? row.monthEnd : null })),
+    };
   }
 
   async function writePlan(client, planId, plan, product) {
-    await client.query("DELETE FROM plan_prices WHERE plan_id = $1 AND NOT (term = ANY($2::text[]))", [planId, plan.prices.map((row) => row.term)]);
+    if (plan.trialDays == null) {
+      await client.query("DELETE FROM plan_prices WHERE plan_id = $1 AND NOT (term = ANY($2::text[]))", [planId, plan.prices.map((row) => row.term)]);
+    }
     for (const row of plan.prices) {
       await client.query(
-        `INSERT INTO plan_prices (plan_id, term, months, price) VALUES ($1, $2, $3, $4)
-         ON CONFLICT (plan_id, term) DO UPDATE SET price = EXCLUDED.price`,
-        [planId, row.term, row.months, row.price],
+        `INSERT INTO plan_prices (plan_id, term, months, price, grace_days, month_end) VALUES ($1, $2, $3, $4, COALESCE($5::int, 0), COALESCE($6::boolean, false))
+         ON CONFLICT (plan_id, term) DO UPDATE SET price = EXCLUDED.price,
+           grace_days = COALESCE($5::int, plan_prices.grace_days), month_end = COALESCE($6::boolean, plan_prices.month_end)`,
+        [planId, row.term, row.months, row.price, row.grace, row.monthEnd],
       );
     }
     await client.query("DELETE FROM page_flags WHERE scope = 'plan' AND subject = $1", [planId]);
@@ -63,7 +76,7 @@ export function registerBilling(app, { pool, wrap, bad, requireSuper }) {
       await client.query("INSERT INTO page_flags (scope, subject, page, enabled) VALUES ('plan', $1, $2, false)", [planId, page]);
     }
     const attendance = product === "Amigozz" || !plan.hidden.includes("/attendance");
-    await client.query("UPDATE plans SET name = $2, active = $3, attendance = $4 WHERE id = $1", [planId, plan.name, plan.active, attendance]);
+    await client.query("UPDATE plans SET name = $2, active = $3, attendance = $4, trial_days = COALESCE($5, trial_days) WHERE id = $1", [planId, plan.name, plan.active, attendance, plan.trialDays]);
   }
 
   async function inTransaction(run) {
@@ -103,12 +116,12 @@ export function registerBilling(app, { pool, wrap, bad, requireSuper }) {
 
   app.patch("/api/admin/plans/:id", wrap(async (req, res) => {
     requireSuper(req.user);
-    const existing = (await pool.query("SELECT id, product FROM plans WHERE id = $1", [req.params.id])).rows[0];
+    const existing = (await pool.query("SELECT id, product, trial_days FROM plans WHERE id = $1", [req.params.id])).rows[0];
     if (!existing) throw bad("Plan not found.", 404);
-    const plan = readPlan(req.body, existing.product);
+    const plan = readPlan(req.body, existing.product, existing.trial_days != null);
     const clash = await pool.query("SELECT 1 FROM plans WHERE product = $1 AND lower(name) = lower($2) AND id <> $3", [existing.product, plan.name, existing.id]);
     if (clash.rowCount) throw bad(`${existing.product} already has a plan called ${plan.name}.`);
-    const used = (await pool.query("SELECT term FROM subscriptions WHERE plan_id = $1", [existing.id])).rows.map((row) => row.term);
+    const used = existing.trial_days != null ? [] : (await pool.query("SELECT term FROM subscriptions WHERE plan_id = $1", [existing.id])).rows.map((row) => row.term);
     const dropped = used.filter((term) => !plan.prices.some((row) => row.term === term));
     if (dropped.length) throw bad(`A tenant is on the ${dropped[0]} term, so it needs a price. Move them first from Upgrade & downgrade.`);
     await inTransaction((client) => writePlan(client, existing.id, plan, existing.product));
@@ -129,7 +142,8 @@ export function registerBilling(app, { pool, wrap, bad, requireSuper }) {
     canRead(req.user);
     const { rows } = await pool.query(
       `SELECT sub.id, s.id AS tenant_id, ${TENANT_NAME} AS tenant, p.product, p.name AS plan, sub.term, sub.amount,
-              sub.coupon_code, sub.started_on, sub.renews_on, sub.status
+              sub.coupon_code, sub.started_on, sub.renews_on, sub.expires_on,
+              CASE WHEN sub.status = 'active' AND sub.expires_on <= current_date THEN 'expired' ELSE sub.status END AS status
        FROM subscriptions sub JOIN settings s ON s.id = sub.settings_id JOIN plans p ON p.id = sub.plan_id
        ORDER BY sub.created_at DESC`,
     );
@@ -176,7 +190,8 @@ export function registerBilling(app, { pool, wrap, bad, requireSuper }) {
     const [tenants, changes] = await Promise.all([
       pool.query(
         `SELECT s.id, ${TENANT_NAME} AS name, CASE WHEN s.tenant_kind = 'attendance_business' THEN 'Amigozz' ELSE 'Petrozz' END AS product,
-                sub.plan_id, p.name AS plan, sub.term, sub.renews_on,
+                sub.plan_id, p.name AS plan, sub.term, sub.renews_on, sub.expires_on,
+                CASE WHEN sub.status = 'active' AND sub.expires_on <= current_date THEN 'expired' ELSE sub.status END AS status,
                 (SELECT max(c.changed_at) FROM plan_changes c WHERE c.settings_id = s.id) AS last_change
          FROM settings s LEFT JOIN subscriptions sub ON sub.settings_id = s.id LEFT JOIN plans p ON p.id = sub.plan_id
          ORDER BY s.created_at`,
@@ -199,7 +214,7 @@ export function registerBilling(app, { pool, wrap, bad, requireSuper }) {
     if (!tenant) throw bad("Pick a tenant.", 404);
     const product = tenant.tenant_kind === "attendance_business" ? "Amigozz" : "Petrozz";
     const target = (await pool.query(
-      `SELECT p.id, p.rank, p.product, pp.months, pp.price FROM plans p JOIN plan_prices pp ON pp.plan_id = p.id WHERE p.id = $1 AND pp.term = $2`,
+      `SELECT p.id, p.rank, p.product, p.trial_days, pp.months, pp.price, pp.grace_days, pp.month_end FROM plans p JOIN plan_prices pp ON pp.plan_id = p.id WHERE p.id = $1 AND pp.term = $2`,
       [planId, term],
     )).rows[0];
     if (!target || target.product !== product) throw bad(`Pick a ${product} plan and one of its billing terms.`);
@@ -215,15 +230,17 @@ export function registerBilling(app, { pool, wrap, bad, requireSuper }) {
       : 0;
     const amount = Math.round(asNumber(target.price) * (1 - percent / 100) * 100) / 100;
     const direction = !current ? "change" : target.rank !== current.rank ? (target.rank > current.rank ? "upgrade" : "downgrade") : target.months !== current.months ? (target.months > current.months ? "upgrade" : "downgrade") : "change";
+    // A new plan starts today and brings its own expiry, which also brings an expired tenant back.
+    const expiry = (await pool.query("SELECT plan_expiry(current_date, $1, $2, $3, $4) AS day", [target.months, target.grace_days, target.month_end, target.trial_days])).rows[0].day;
     if (current) {
       await pool.query(
-        "UPDATE subscriptions SET plan_id = $1, term = $2, amount = $3, status = 'active', renews_on = (current_date + ($4 || ' months')::interval)::date WHERE id = $5",
-        [target.id, term, amount, String(target.months), current.id],
+        "UPDATE subscriptions SET plan_id = $1, term = $2, amount = $3, status = 'active', started_on = current_date, renews_on = CASE WHEN $6::int IS NOT NULL THEN $5::date ELSE (current_date + ($4 || ' months')::interval)::date END, expires_on = $5 WHERE id = $7",
+        [target.id, term, amount, String(target.months), expiry, target.trial_days, current.id],
       );
     } else {
       await pool.query(
-        "INSERT INTO subscriptions (settings_id, plan_id, term, amount, renews_on) VALUES ($1, $2, $3, $4, (current_date + ($5 || ' months')::interval)::date)",
-        [settingsId, target.id, term, amount, String(target.months)],
+        "INSERT INTO subscriptions (settings_id, plan_id, term, amount, renews_on, expires_on) VALUES ($1, $2, $3, $4, CASE WHEN $6::int IS NOT NULL THEN $5::date ELSE (current_date + ($7 || ' months')::interval)::date END, $5)",
+        [settingsId, target.id, term, amount, expiry, target.trial_days, String(target.months)],
       );
     }
     await pool.query(
@@ -233,4 +250,33 @@ export function registerBilling(app, { pool, wrap, bad, requireSuper }) {
     clearPageCache();
     res.json({ ok: true, direction });
   }));
+}
+
+/** A new tenant starts on its product's Trial plan: active for the trial length, then inactive. `db` is a client or pool. */
+export async function startTrial(db, settingsId, product) {
+  const trial = (await db.query(
+    `SELECT p.id, p.trial_days, pp.term FROM plans p JOIN plan_prices pp ON pp.plan_id = p.id WHERE p.product = $1 AND p.trial_days IS NOT NULL LIMIT 1`,
+    [product],
+  )).rows[0];
+  if (!trial) return;
+  await db.query(
+    `INSERT INTO subscriptions (settings_id, plan_id, term, amount, started_on, renews_on, expires_on)
+     VALUES ($1, $2, $3, 0, current_date, current_date + $4::int, current_date + $4::int)
+     ON CONFLICT (settings_id) DO NOTHING`,
+    [settingsId, trial.id, trial.term, trial.trial_days],
+  );
+}
+
+/** True when the tenant's plan has run out (its expiry day has come). Tenants without a subscription are not blocked. */
+export async function planExpired(pool, settingsId) {
+  const { rows } = await pool.query("SELECT status = 'expired' OR (status = 'active' AND expires_on <= current_date) AS expired FROM subscriptions WHERE settings_id = $1", [settingsId]);
+  return rows[0]?.expired === true;
+}
+
+export const PLAN_EXPIRED_MESSAGE = "Your plan has expired. Please contact Fintoz to renew.";
+
+/** Marks subscriptions whose expiry day has come as expired. Run at start and every hour. */
+export async function expireSubscriptions(pool) {
+  const { rowCount } = await pool.query("UPDATE subscriptions SET status = 'expired' WHERE status = 'active' AND expires_on IS NOT NULL AND expires_on <= current_date");
+  return rowCount;
 }
