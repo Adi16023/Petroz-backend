@@ -32,6 +32,7 @@ test("plans, Free100, and existing tenants subscribed on Pro with a paid cash in
     assert.deepEqual(plans.find((p) => p.product === "Petrozz" && p.code === "pro").prices.map((p) => p.term), ["6 months", "1 year", "2 years"]);
     assert.deepEqual(plans.find((p) => p.product === "Amigozz" && p.code === "max").prices.map((p) => p.term), ["Monthly", "Yearly"]);
     assert.equal(plans.find((p) => p.product === "Petrozz" && p.code === "basic").attendance, false);
+    assert.ok(plans.filter((p) => p.product === "Amigozz").every((p) => p.attendance === true)); // Amigozz is attendance
     assert.equal(plans.find((p) => p.product === "Petrozz" && p.code === "pro").attendance, true);
 
     const subs = await get("/admin/subscriptions");

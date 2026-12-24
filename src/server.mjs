@@ -18,6 +18,7 @@ import { registerBlog, registerPublicBlog } from "./blog.mjs";
 import { registerPublicVideoTutorials, registerVideoTutorials } from "./video-tutorials.mjs";
 import { registerPublicSeo, registerSeo } from "./seo.mjs";
 import { registerBilling } from "./billing.mjs";
+import { pageAccess, registerFlags } from "./flags.mjs";
 import { registerTeam } from "./team.mjs";
 import { registerAdminPlatform, startHealthRecorder } from "./admin-platform.mjs";
 import { registerPublicWhatsapp, registerWhatsapp } from "./whatsapp.mjs";
@@ -244,7 +245,7 @@ app.post("/api/login", wrap(async (req, res) => {
   const business = await loadBusinessSettings(pool, user.settings_id);
   res.json({
     token: signToken(user, { mobile: isMobileClient(req) }),
-    user: partyDto({ ...user, ...business, outlet_ids: outletIds }),
+    user: { ...partyDto({ ...user, ...business, outlet_ids: outletIds }), ...(await pageAccess(pool, user)) },
   });
 }));
 
@@ -260,7 +261,7 @@ app.get("/api/me", wrap(async (req, res) => {
   const outletIds = await outletIdsFor(pool, req.user);
   const business = await loadBusinessSettings(pool, req.user.settings_id);
   const photoKey = req.user.profile?.photoKey;
-  res.json({ ...partyDto({ ...req.user, ...business, outlet_ids: outletIds }), photoUrl: photoKey ? await signedUrl(photoKey) : null });
+  res.json({ ...partyDto({ ...req.user, ...business, outlet_ids: outletIds }), ...(await pageAccess(pool, req.user)), photoUrl: photoKey ? await signedUrl(photoKey) : null });
 }));
 
 function keptText(current, fallback) {
@@ -2272,6 +2273,7 @@ registerSeo(app, { pool, wrap, bad, requireSuper });
 registerAdminPlatform(app, { pool, wrap, bad, requireSuper });
 registerTeam(app, { pool, wrap, bad, requireSuper });
 registerBilling(app, { pool, wrap, bad, requireSuper });
+registerFlags(app, { pool, wrap, bad, requireSuper });
 
 function ticketDto(row) {
   return {

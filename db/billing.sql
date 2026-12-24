@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS payments (
 INSERT INTO plans (product, code, name, rank, attendance) VALUES
   ('Petrozz', 'basic', 'Basic', 1, false),
   ('Petrozz', 'pro', 'Pro', 2, true),
-  ('Amigozz', 'basic', 'Basic', 1, false),
+  ('Amigozz', 'basic', 'Basic', 1, true),
   ('Amigozz', 'pro', 'Pro', 2, true),
   ('Amigozz', 'max', 'Max', 3, true)
 ON CONFLICT (product, code) DO NOTHING;

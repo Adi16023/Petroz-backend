@@ -5,7 +5,7 @@ const asNumber = (value) => Number(value ?? 0);
 export function registerBilling(app, { pool, wrap, bad, requireSuper }) {
   /** The super admin and the finance and sales team read billing. */
   function canRead(user) {
-    if (!["super_admin", "team_finance", "team_sales", "team_admin"].includes(user.role)) requireSuper(user);
+    if (!["super_admin", "team_finance", "team_sales", "team_admin", "team_support"].includes(user.role)) requireSuper(user);
   }
 
   app.get("/api/admin/plans", wrap(async (req, res) => {

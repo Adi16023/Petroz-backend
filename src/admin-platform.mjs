@@ -10,6 +10,8 @@ export const DEFAULT_SITES = [
   { key: "site-petrozz", name: "petrozz.fintoz.co", url: "https://petrozz.fintoz.co/login" },
   { key: "site-amigozz", name: "amigozz.fintoz.co", url: "https://amigozz.fintoz.co/login" },
   { key: "site-admin", name: "admin.fintoz.co", url: "https://admin.fintoz.co/login" },
+  { key: "site-sandbox", name: "sandbox.fintoz.co", url: "https://sandbox.fintoz.co/login" },
+  { key: "site-work", name: "work.fintoz.co", url: "https://work.fintoz.co/login" },
 ];
 
 const SLOW_MS = 2500;

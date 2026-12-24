@@ -23,6 +23,7 @@ const seo = fs.readFileSync(path.join(dir, "seo.sql"), "utf8");
 const whatsapp = fs.readFileSync(path.join(dir, "whatsapp.sql"), "utf8");
 const adminPlatform = fs.readFileSync(path.join(dir, "admin-platform.sql"), "utf8");
 const team = fs.readFileSync(path.join(dir, "team.sql"), "utf8");
+const flags = fs.readFileSync(path.join(dir, "flags.sql"), "utf8");
 const billing = fs.readFileSync(path.join(dir, "billing.sql"), "utf8");
 const face = fs.readFileSync(path.join(dir, "face.sql"), "utf8");
 const people = fs.readFileSync(path.join(dir, "people.sql"), "utf8");
@@ -118,6 +119,7 @@ export async function migrate() {
     await client.query(adminPlatform);
     await client.query(team);
     await client.query(billing);
+    await client.query(flags);
     await client.query(face);
     await client.query(people);
     await client.query(allowances);
