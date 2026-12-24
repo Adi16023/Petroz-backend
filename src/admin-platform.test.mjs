@@ -54,7 +54,7 @@ test("tenants are read from companies, add-ons toggle per company, and health is
   try {
     await db.exec(`
       CREATE TABLE settings (id uuid PRIMARY KEY, business_name text, tenant_kind text, created_at timestamptz DEFAULT now());
-      CREATE TABLE users (id uuid PRIMARY KEY, settings_id uuid, role text, name text, active boolean DEFAULT true, created_at timestamptz DEFAULT now());
+      CREATE TABLE users (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), settings_id uuid, outlet_id uuid, role text, name text, email text, phone text, active boolean DEFAULT true, created_at timestamptz DEFAULT now());
       CREATE TABLE outlets (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), settings_id uuid, name text, city text, brand text);
       CREATE TABLE support_tickets (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), status text);
       CREATE TABLE activity (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), at timestamptz DEFAULT now(), outlet_id uuid, actor_id uuid, action text, detail text, status text);
@@ -93,6 +93,19 @@ test("tenants are read from companies, add-ons toggle per company, and health is
     assert.equal(tenantProduct("attendance_business"), "Amigozz");
 
     await db.exec(`INSERT INTO activity (outlet_id, actor_id, action, detail) SELECT id, '${userId}', 'Shift closed', 'Anna Nagar' FROM outlets WHERE name = 'Anna Nagar'`);
+    await db.exec(`INSERT INTO users (settings_id, role, name) VALUES ('${settingsId}', 'staff', 'Anil'), ('${settingsId}', 'staff', 'Bela'), (NULL, 'super_admin', 'Root')`);
+    const firstPage = (await call("/admin/directory?limit=2&offset=0")).body;
+    assert.equal(firstPage.total, 4);
+    assert.equal(firstPage.rows.length, 2);
+    assert.deepEqual(firstPage.rows.map((row) => row.name), ["Anil", "Asha"]);
+    assert.deepEqual((await call("/admin/directory?limit=2&offset=2")).body.rows.map((row) => row.name), ["Bela", "Ravi"]);
+    const found = (await call("/admin/directory?q=velach")).body;
+    assert.equal(found.total, 3);
+    assert.deepEqual(found.rows[0].outlets.sort(), ["Anna Nagar", "Velachery"]);
+    assert.equal((await call("/admin/directory?role=admin")).body.total, 1);
+    assert.equal((await call("/admin/directory?q=%25")).body.total, 0);
+    await db.exec(`UPDATE users SET active = false WHERE name = 'Bela'`);
+    assert.equal((await call("/admin/directory?status=inactive")).body.rows[0].name, "Bela");
     const overview = (await call("/admin/overview")).body;
     assert.deepEqual(overview.companies, { Petrozz: 1, Amigozz: 1 });
     assert.equal(overview.outlets, 2);
@@ -136,6 +149,7 @@ test("tenants are read from companies, add-ons toggle per company, and health is
     assert.equal((await call("/admin/health")).status, 403);
     assert.equal((await call("/admin/tenants")).status, 403);
     assert.equal((await call("/admin/overview")).status, 403);
+    assert.equal((await call("/admin/directory")).status, 403);
     assert.equal((await call("/admin/activity")).status, 403);
     assert.equal((await call("/addons")).status, 200);
   } finally {

@@ -201,6 +201,39 @@ export function registerAdminPlatform(app, { pool, wrap, bad, requireSuper, env 
     res.json(await tenantRows());
   }));
 
+  /** One page of everyone who can sign in (not the super admins), filtered and counted in the database. */
+  app.get("/api/admin/directory", wrap(async (req, res) => {
+    requireSuper(req.user);
+    const limit = Math.min(100, Math.max(1, Math.floor(Number(req.query.limit)) || 10));
+    const offset = Math.max(0, Math.floor(Number(req.query.offset)) || 0);
+    const q = String(req.query.q ?? "").trim().slice(0, 100);
+    const like = q ? `%${q.replace(/[\\%_]/g, (char) => `\\${char}`)}%` : null;
+    const role = req.query.role ? String(req.query.role) : null;
+    const active = req.query.status === "active" ? true : req.query.status === "inactive" ? false : null;
+    const people = `
+      WITH people AS (
+        SELECT u.id, u.name, COALESCE(u.email, '') AS email, COALESCE(u.phone, '') AS phone, u.role::text AS role, u.active,
+               CASE
+                 WHEN u.outlet_id IS NULL THEN COALESCE((SELECT array_agg(o.name ORDER BY o.name) FROM outlets o WHERE o.settings_id = u.settings_id), '{}')
+                 ELSE ARRAY[(SELECT o.name FROM outlets o WHERE o.id = u.outlet_id)]
+               END AS outlets
+        FROM users u
+        WHERE u.role::text <> 'super_admin'
+      )
+      SELECT * FROM people
+      WHERE ($1::text IS NULL OR name ILIKE $1 OR email ILIKE $1 OR phone ILIKE $1 OR array_to_string(outlets, ' ') ILIKE $1 OR role ILIKE $1)
+        AND ($2::text IS NULL OR role = $2)
+        AND ($3::boolean IS NULL OR active = $3)`;
+    const [page, total] = await Promise.all([
+      pool.query(`${people} ORDER BY lower(name), id LIMIT $4 OFFSET $5`, [like, role, active, limit, offset]),
+      pool.query(`SELECT count(*)::int AS n FROM (${people}) matched`, [like, role, active]),
+    ]);
+    res.json({
+      total: total.rows[0]?.n ?? 0,
+      rows: page.rows.map((row) => ({ id: row.id, name: row.name, email: row.email, phone: row.phone, role: row.role, active: row.active, outlets: row.outlets.filter(Boolean) })),
+    });
+  }));
+
   app.get("/api/admin/overview", wrap(async (req, res) => {
     requireSuper(req.user);
     const tenants = await tenantRows();
