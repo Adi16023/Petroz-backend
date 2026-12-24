@@ -5,12 +5,15 @@ import express from "express";
 import { PGlite } from "@electric-sql/pglite";
 import { registerBilling } from "./billing.mjs";
 
-test("plans, Free100, and existing tenants subscribed on Pro with a paid cash invoice", async () => {
+test("plans, FREE100, and existing tenants subscribed on Pro with a paid cash invoice", async () => {
   const db = new PGlite();
   let server;
   try {
-    await db.exec(`CREATE TABLE settings (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), business_name text, tenant_kind text, created_at timestamptz NOT NULL DEFAULT now());`);
+    await db.exec(`CREATE TABLE settings (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), business_name text, tenant_kind text, created_at timestamptz NOT NULL DEFAULT now());
+      CREATE TABLE users (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), settings_id uuid, role text, name text, created_at timestamptz NOT NULL DEFAULT now());`);
     await db.exec(`INSERT INTO settings (business_name) VALUES ('Madesh'); INSERT INTO settings (business_name, tenant_kind) VALUES ('G Company', 'attendance_business');`);
+    // a Petrozz tenant with no business name is shown by its owner's name
+    await db.exec(`INSERT INTO settings (business_name) VALUES (NULL); INSERT INTO users (settings_id, role, name) SELECT id, 'owner', 'Charan' FROM settings WHERE business_name IS NULL;`);
     const billing = readFileSync(new URL("../db/billing.sql", import.meta.url), "utf8");
     await db.exec(billing);
     await db.exec(billing); // running the migration again changes nothing
@@ -36,20 +39,45 @@ test("plans, Free100, and existing tenants subscribed on Pro with a paid cash in
     assert.equal(plans.find((p) => p.product === "Petrozz" && p.code === "pro").attendance, true);
 
     const subs = await get("/admin/subscriptions");
-    assert.equal(subs.length, 2);
-    assert.ok(subs.every((s) => s.plan === "Pro" && s.status === "active" && s.coupon_code === "Free100" && s.amount === 0));
+    assert.equal(subs.length, 3);
+    assert.deepEqual(subs.map((x) => x.tenant).sort(), ["Charan", "G Company", "Madesh"]);
+    assert.ok(subs.every((s) => s.plan === "Pro" && s.status === "active" && s.coupon_code === "FREE100" && s.amount === 0));
     assert.equal(subs.find((s) => s.product === "Petrozz").term, "1 year");
     assert.equal(subs.find((s) => s.product === "Amigozz").term, "Yearly");
 
     const invoices = await get("/admin/invoices");
-    assert.equal(invoices.length, 2);
+    assert.equal(invoices.length, 3);
+    assert.ok(invoices.every((i) => i.tenant));
     assert.ok(invoices.every((i) => i.status === "paid" && i.amount === 0 && i.discount === i.list_amount && i.list_amount > 0));
-    assert.equal(new Set(invoices.map((i) => i.number)).size, 2);
+    assert.equal(new Set(invoices.map((i) => i.number)).size, 3);
 
     const payments = await get("/admin/payments");
-    assert.ok(payments.length === 2 && payments.every((p) => p.method === "cash" && p.status === "paid"));
+    assert.ok(payments.length === 3 && payments.every((p) => p.tenant) && payments.every((p) => p.method === "cash" && p.status === "paid"));
     const coupons = await get("/admin/coupons");
-    assert.deepEqual([coupons[0].code, coupons[0].percent_off, coupons[0].used], ["Free100", 100, 2]);
+    assert.deepEqual([coupons[0].code, coupons[0].percent_off, coupons[0].used], ["FREE100", 100, 3]);
+
+    // Upgrades list every tenant, change a plan, and keep a FREE100 tenant free.
+    const before = await get("/admin/upgrades");
+    assert.equal(before.tenants.length, 3);
+    const petrozz = before.tenants.find((t) => t.name === "Madesh");
+    const basic = plans.find((p) => p.product === "Petrozz" && p.code === "basic");
+    const wrongProduct = plans.find((p) => p.product === "Amigozz" && p.code === "max");
+    const post = async (body) => { const r = await fetch(`http://127.0.0.1:${server.address().port}/api/admin/upgrades`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }); return { status: r.status, body: await r.json() }; };
+    assert.equal((await post({ settingsId: petrozz.id, planId: wrongProduct.id, term: "Yearly" })).status, 400);
+    const down = await post({ settingsId: petrozz.id, planId: basic.id, term: "6 months" });
+    assert.equal(down.body.direction, "downgrade");
+    assert.equal((await post({ settingsId: petrozz.id, planId: basic.id, term: "6 months" })).status, 400);
+    const after = await get("/admin/upgrades");
+    assert.equal(after.tenants.find((t) => t.id === petrozz.id).plan, "Basic");
+    assert.equal(after.changes.length, 1);
+    assert.equal(after.changes[0].from_plan, "Pro");
+    assert.equal((await get("/admin/subscriptions")).find((x) => x.tenant === "Madesh").amount, 0);
+
+    // The old spelling of the coupon is moved to FREE100 when the migration runs again.
+    await db.exec(`INSERT INTO coupons (code, percent_off) VALUES ('Free100', 100); UPDATE subscriptions SET coupon_code = 'Free100'; UPDATE invoices SET coupon_code = 'Free100'; DELETE FROM coupons WHERE code = 'FREE100';`);
+    await db.exec(billing);
+    const moved = await get("/admin/coupons");
+    assert.deepEqual(moved.map((c) => [c.code, c.used]), [["FREE100", 3]]);
   } finally {
     server?.close();
     await db.close();

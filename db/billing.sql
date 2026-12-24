@@ -89,10 +89,26 @@ JOIN (VALUES
 ) AS t (product, code, term, months, price) ON t.product = p.product AND t.code = p.code
 ON CONFLICT (plan_id, term) DO NOTHING;
 
-INSERT INTO coupons (code, percent_off) VALUES ('Free100', 100) ON CONFLICT (code) DO NOTHING;
+CREATE TABLE IF NOT EXISTS plan_changes (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  settings_id uuid NOT NULL REFERENCES settings (id) ON DELETE CASCADE,
+  from_plan_id uuid REFERENCES plans (id),
+  from_term text,
+  to_plan_id uuid NOT NULL REFERENCES plans (id),
+  to_term text NOT NULL,
+  direction text NOT NULL CHECK (direction IN ('upgrade', 'downgrade', 'change')),
+  changed_by uuid,
+  changed_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- The free coupon is FREE100 (it was first seeded as Free100): move anything that used the old spelling.
+INSERT INTO coupons (code, percent_off) VALUES ('FREE100', 100) ON CONFLICT (code) DO NOTHING;
+UPDATE subscriptions SET coupon_code = 'FREE100' WHERE coupon_code = 'Free100';
+UPDATE invoices SET coupon_code = 'FREE100' WHERE coupon_code = 'Free100';
+DELETE FROM coupons WHERE code = 'Free100';
 
 -- Every tenant that exists and has no subscription yet goes on its product's Pro plan (Petrozz: 1 year, Amigozz: yearly),
--- invoiced at the list price, 100% off with Free100, and paid in cash.
+-- invoiced at the list price, 100% off with FREE100, and paid in cash.
 DO $$
 DECLARE
   tenant record;
@@ -111,10 +127,10 @@ BEGIN
     WHERE p.product = tenant.product AND p.code = 'pro' AND pp.term = CASE WHEN tenant.product = 'Petrozz' THEN '1 year' ELSE 'Yearly' END;
     CONTINUE WHEN chosen.plan_id IS NULL;
     INSERT INTO subscriptions (settings_id, plan_id, term, amount, coupon_code, started_on, renews_on)
-    VALUES (tenant.id, chosen.plan_id, chosen.term, 0, 'Free100', current_date, (current_date + (chosen.months || ' months')::interval)::date)
+    VALUES (tenant.id, chosen.plan_id, chosen.term, 0, 'FREE100', current_date, (current_date + (chosen.months || ' months')::interval)::date)
     RETURNING id INTO sub;
     INSERT INTO invoices (number, settings_id, subscription_id, list_amount, discount, amount, coupon_code, status)
-    VALUES ('FTZ-' || to_char(current_date, 'YYYY') || '-' || lpad(nextval('invoice_number_seq')::text, 4, '0'), tenant.id, sub, chosen.price, chosen.price, 0, 'Free100', 'paid')
+    VALUES ('FTZ-' || to_char(current_date, 'YYYY') || '-' || lpad(nextval('invoice_number_seq')::text, 4, '0'), tenant.id, sub, chosen.price, chosen.price, 0, 'FREE100', 'paid')
     RETURNING id INTO inv;
     INSERT INTO payments (invoice_id, settings_id, amount, method, status) VALUES (inv, tenant.id, 0, 'cash', 'paid');
   END LOOP;
